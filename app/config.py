@@ -44,8 +44,21 @@ class Settings(BaseSettings):
     breaker_failure_threshold: int = 5
     breaker_cooldown_seconds: float = 30.0
 
-    # Gateway self auth — reserved, not enforced in W1 (see app.main.gateway_auth).
+    # Gateway client auth: Bearer key checked with a constant-time comparison.
+    # Empty value fully disables auth (local/dev/CI compatibility mode).
     gateway_api_key: str = ""
+
+    # Input guard: rule-based prompt-injection / jailbreak screening on the
+    # parsed chat messages. "all" or a CSV of category names.
+    input_guard_enabled: bool = True
+    input_guard_categories: str = "all"
+
+    # Output guard: PII masking on response content. Types is "all" or a CSV
+    # of hkid,cn_id,credit_card,phone_cn,phone_hk,email; whitelist holds exact
+    # strings that must reach the caller verbatim.
+    output_guard_enabled: bool = True
+    output_pii_types: str = "all"
+    output_pii_whitelist: str = ""
 
     # Rate limiting (Redis + Lua, per tenant). Empty redis_url disables the
     # limiter entirely (fail-open): requests are never blocked by config drift.

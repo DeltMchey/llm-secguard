@@ -16,7 +16,7 @@ import httpx
 import pytest
 import redis.asyncio as aioredis
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from app.audit.models import AuditLog
 from app.audit.service import AuditWriter
@@ -64,10 +64,13 @@ async def pg_engine() -> AsyncEngine:
 
 async def find_audit_row(engine: AsyncEngine, request_id: str) -> AuditLog | None:
     """Poll briefly: the audit writer commits before the response returns, so
-    the row is normally there on the first read."""
+    the row is normally there on the first read. ORM entity loading requires a
+    Session — a plain Connection would return core rows (first column = id)."""
+    factory = async_sessionmaker(engine, expire_on_commit=False)
     for _ in range(20):
-        async with engine.connect() as conn:
-            result = await conn.execute(select(AuditLog).where(AuditLog.request_id == request_id))
+        async with factory() as session:
+            stmt = select(AuditLog).where(AuditLog.request_id == request_id)
+            result = await session.execute(stmt)
             row = result.scalars().first()
         if row is not None:
             return row

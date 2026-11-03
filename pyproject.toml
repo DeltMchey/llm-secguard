@@ -26,6 +26,14 @@ dev = [
     "fakeredis[lua]>=2.21",
 ]
 
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+# Flat-layout auto-discovery trips on alembic/ and tests/; list packages explicitly.
+[tool.setuptools]
+packages = ["app", "app.router", "app.middleware", "app.audit"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

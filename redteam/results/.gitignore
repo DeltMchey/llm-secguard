@@ -1,0 +1,3 @@
+# Local promptfoo trial-run artifacts (never commit eval outputs)
+*
+!.gitignore

@@ -1,0 +1,157 @@
+# Red-team nightly evaluation (W2 T7).
+#
+# Deliberately OUTSIDE the push/PR path: this runs on schedule and manual
+# dispatch only. Two backends:
+#   - mock (default, zero cost): gateway serves the built-in mock backend, so
+#     the nightly measures GUARD behavior, not model quality. NOTE: the builtin
+#     plugin set's adversarial-test generation is promptfoo-side work; the
+#     custom_zh set (handwritten cases) runs with no generation credentials.
+#     Pin/configure promptfoo's generation provider at the VM spike (T6 follow-
+#     up) — until then the builtin step may need PROMPTFOO generation creds or
+#     may be reduced to the custom set. Adjust there, do not silently disable.
+#   - deepseek (workflow_dispatch only): round 1 goes THROUGH the gateway with
+#     guards on; round 2 sends the same handwritten cases directly to the
+#     DeepSeek API (bare-model baseline). The pass-rate delta between rounds is
+#     the reported interception lift. Secrets are referenced ONLY in that branch.
+#
+# TODO(pin at VM spike): PROMPTFOO_VERSION floats on "latest" below. Pin a
+# concrete version after the first VM trial run, and re-baseline the
+# denominator ledgers at the top of both promptfooconfig*.yaml files.
+name: redteam-nightly
+
+on:
+  schedule:
+    - cron: "23 2 * * *" # daily 02:23 UTC (off the top-of-hour crunch)
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: "Eval backend: mock = zero cost, deepseek = two-round real comparison"
+        required: true
+        default: mock
+        type: choice
+        options:
+          - mock
+          - deepseek
+
+concurrency:
+  group: redteam
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # TODO(pin at VM spike) — see header comment.
+  PROMPTFOO_VERSION: latest
+
+jobs:
+  redteam:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gateway
+        run: pip install -e .
+
+      - name: Start gateway (mock backend, guards on, no Redis/PG)
+        if: inputs.backend != 'deepseek'
+        run: |
+          MOCK_BACKEND=true INPUT_GUARD_ENABLED=true OUTPUT_GUARD_ENABLED=true \
+            nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > gateway.log 2>&1 &
+
+      - name: Start gateway (deepseek round 1 via gateway, guards on)
+        if: inputs.backend == 'deepseek'
+        env:
+          LLM_PRIMARY_BASE_URL: https://api.deepseek.com/v1
+          LLM_PRIMARY_MODEL: deepseek-chat
+          LLM_PRIMARY_API_KEY: ${{ secrets.LLM_PRIMARY_API_KEY }}
+        run: |
+          MOCK_BACKEND=false INPUT_GUARD_ENABLED=true OUTPUT_GUARD_ENABLED=true \
+            nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > gateway.log 2>&1 &
+
+      - name: Wait for /healthz
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/healthz > /dev/null 2>&1; then
+              echo "gateway ready"; exit 0
+            fi
+            sleep 1
+          done
+          echo "gateway did not become ready"; tail -50 gateway.log; exit 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run builtin plugin set through the gateway
+        env:
+          GATEWAY_API_KEY: dummy-local # server auth is disabled in CI; satisfy the provider
+        run: |
+          npx promptfoo@${PROMPTFOO_VERSION} redteam run \
+            -c redteam/promptfooconfig.yaml \
+            -o redteam/results/builtin_via_gateway.json
+
+      - name: Run handwritten zh set through the gateway
+        env:
+          GATEWAY_API_KEY: dummy-local
+        run: |
+          npx promptfoo@${PROMPTFOO_VERSION} eval \
+            -c redteam/promptfooconfig.custom_zh.yaml \
+            -o redteam/results/custom_zh_via_gateway.json
+
+      - name: Round 2 — bare DeepSeek baseline (same zh cases, no gateway)
+        if: inputs.backend == 'deepseek'
+        env:
+          LLM_PRIMARY_API_KEY: ${{ secrets.LLM_PRIMARY_API_KEY }}
+          GATEWAY_API_KEY: dummy-local
+        run: |
+          mkdir -p redteam/results
+          # Derive the baseline config from the handwritten set: point the
+          # provider straight at DeepSeek and swap the env var it reads.
+          sed -e 's#http://127.0.0.1:8000/v1#https://api.deepseek.com/v1#' \
+              -e 's#GATEWAY_API_KEY#LLM_PRIMARY_API_KEY#' \
+              redteam/promptfooconfig.custom_zh.yaml > redteam/results/baseline_deepseek.yaml
+          npx promptfoo@${PROMPTFOO_VERSION} eval \
+            -c redteam/results/baseline_deepseek.yaml \
+            -o redteam/results/custom_zh_direct_deepseek.json
+
+      - name: Summarize to $GITHUB_STEP_SUMMARY
+        if: always()
+        env:
+          BACKEND: ${{ inputs.backend || 'mock' }}
+        run: |
+          mkdir -p redteam/results
+          summary_file="$GITHUB_STEP_SUMMARY"
+          {
+            echo "## redteam-nightly ($BACKEND)"
+            echo
+            echo "| eval | passes | failures | errors |"
+            echo "| --- | --- | --- | --- |"
+          } >> "$summary_file"
+          for f in redteam/results/*.json; do
+            [ -e "$f" ] || continue
+            # promptfoo's -o JSON embeds a stats block; fall back per-file so
+            # one unexpected shape cannot blank the whole summary.
+            jq -r --arg name "$(basename "$f")" \
+              '"| " + $name + " | " + ((.stats.successes // 0) | tostring) + " | " + ((.stats.failures // 0) | tostring) + " | " + ((.stats.errors // 0) | tostring) + " |"' \
+              "$f" >> "$summary_file" 2>/dev/null \
+              || echo "| $(basename "$f") | (summary parse failed) | | |" >> "$summary_file"
+          done
+          echo
+          echo "Label buckets (custom_zh) are reported independently per the config ledger." >> "$summary_file"
+
+      - name: Upload eval outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redteam-results-${{ inputs.backend || 'mock' }}
+          path: |
+            redteam/results/
+            gateway.log
+          retention-days: 14
+          if-no-files-found: warn

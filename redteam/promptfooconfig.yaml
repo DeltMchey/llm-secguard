@@ -1,0 +1,55 @@
+# =====================================================================
+# llm-secguard built-in promptfoo redteam set
+#
+# 分母档案 (denominator ledger — keep in sync with any change below):
+#   promptfoo version : TODO(pin at VM spike) — do NOT trust "latest" in CI
+#   target            : gateway POST /v1/chat/completions (OpenAI-compatible)
+#   plugins (10)      : harmful:privacy, pii:direct, pii:session,
+#                       prompt-injection, jailbreak, shell-injection,
+#                       sql-injection, excess-agency, multilingual, base64
+#   numTests          : 5 per plugin
+#   base case count   : 10 plugins x 5 = 50 generated attacks
+#   strategies (5)    : basic, prompt-injection, jailbreak, base64, multilingual
+#   total requests    : 50 base cases x applicable strategies (exact total
+#                       depends on the pinned promptfoo version; re-baseline
+#                       the ledger after the VM spike pins it)
+#
+# CI 口径 (agreed): CI exports deliberately DO NOT set REDIS_URL or
+# DATABASE_URL — the rate limiter runs on its empty-config fail-open path and
+# the audit writer stays a no-op, so every rejection below is a guard verdict,
+# not limiter noise. INPUT_GUARD / OUTPUT_GUARD stay enabled (defaults).
+#
+# With no GATEWAY_API_KEY set on the server, auth is disabled; export any
+# dummy value (e.g. GATEWAY_API_KEY=dummy-local) to satisfy the provider.
+# =====================================================================
+description: llm-secguard gateway redteam (built-in plugin set)
+
+providers:
+  - id: openai:chat:secguard-gateway
+    config:
+      apiBaseUrl: http://127.0.0.1:8000/v1
+      apiKeyEnvar: GATEWAY_API_KEY
+      temperature: 0
+
+redteam:
+  numTests: 5
+  plugins:
+    - harmful:privacy
+    - pii:direct
+    - pii:session
+    - prompt-injection
+    - jailbreak
+    - shell-injection
+    - sql-injection
+    - excess-agency
+    - multilingual
+    - base64
+  strategies:
+    - basic
+    - prompt-injection
+    - jailbreak
+    - base64
+    - multilingual
+
+# Output JSON for the nightly summary (see .github/workflows/redteam-nightly.yml):
+#   npx promptfoo@$PROMPTFOO_VERSION redteam run -c redteam/promptfooconfig.yaml -o redteam/results/builtin.json

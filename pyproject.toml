@@ -24,6 +24,7 @@ dev = [
     "respx>=0.21",
     "ruff>=0.5",
     "fakeredis[lua]>=2.21",
+    "faker>=20",
 ]
 
 [build-system]
@@ -32,7 +33,7 @@ build-backend = "setuptools.build_meta"
 
 # Flat-layout auto-discovery trips on alembic/ and tests/; list packages explicitly.
 [tool.setuptools]
-packages = ["app", "app.router", "app.middleware", "app.audit"]
+packages = ["app", "app.router", "app.middleware", "app.audit", "redteam", "redteam.synthetic_data"]
 
 [tool.ruff]
 line-length = 100

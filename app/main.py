@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.audit.service import AuditWriter, build_audit
 from app.config import Settings, get_settings
 from app.metrics import prometheus_registry, register_breaker_snapshot
 from app.middleware.rate_limit import RateLimiter, RateLimitMiddleware
@@ -73,6 +74,7 @@ def create_app(
     settings: Settings | None = None,
     clock: Clock | None = None,
     limiter: RateLimiter | None = None,
+    audit: AuditWriter | None = None,
 ) -> FastAPI:
     """Build the gateway app.
 
@@ -113,14 +115,62 @@ def create_app(
                 "rate limiting disabled: REDIS_URL not set (fail-open by configuration)"
             )
 
+        # Audit log: explicit writer (tests) or DATABASE_URL; without it a
+        # no-op keeps the request path untouched.
+        owned_audit = audit or build_audit(settings.database_url)
+        app.state.audit = owned_audit
+        if owned_audit is None:
+            _log.warning("audit logging disabled: DATABASE_URL not set")
+
         yield
 
         if owned_limiter is not None:
             await owned_limiter.aclose()
+        if owned_audit is not None:
+            await owned_audit.aclose()
         await client.aclose()
 
     app = FastAPI(title="llm-secguard", version="0.1.0", lifespan=lifespan)
     app.add_middleware(RateLimitMiddleware)
+
+    async def _record_audit(
+        request: Request,
+        *,
+        status_code: int,
+        model_requested: str | None,
+        result: Any = None,
+        latency_ms: int,
+        usage: dict[str, Any] | None = None,
+    ) -> None:
+        audit_writer: Any = request.app.state.audit
+        if audit_writer is None:
+            return
+        ctx = getattr(request.state, "secguard_rate_ctx", None) or {}
+        failures = None
+        candidate = None
+        served_model = None
+        fallback_used = False
+        if result is not None:
+            candidate = result.candidate
+            served_model = result.body.get("model") if isinstance(result.body, dict) else None
+            fallback_used = bool(result.failures)
+            failures = result.failures or None
+        usage = usage or {}
+        await audit_writer.record(
+            tenant=ctx.get("tenant", "default"),
+            request_id=ctx.get("request_id") or str(uuid4()),
+            model_requested=model_requested,
+            upstream_candidate=candidate,
+            served_model=served_model,
+            status_code=status_code,
+            fallback_used=fallback_used,
+            failures=failures,
+            latency_ms=latency_ms,
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+            total_tokens=usage.get("total_tokens"),
+            rate_limit_rejected=False,
+        )
 
     @app.post(
         "/v1/chat/completions",
@@ -130,16 +180,25 @@ def create_app(
     async def chat_completions(
         body: ChatCompletionRequest, request: Request
     ) -> JSONResponse:
+        started = _clock()
         ctx = getattr(request.state, "secguard_rate_ctx", None) or {}
         request_id = ctx.get("request_id") or str(uuid4())
 
-        async def finish(status: int, content: dict, headers: dict) -> JSONResponse:
-            # Per-request audit trail + latency recording land with the
-            # PostgreSQL audit store (next commit).
-            return JSONResponse(
+        async def finish(
+            status: int, content: dict, headers: dict, result: Any = None
+        ) -> JSONResponse:
+            # Request latency is recorded once, in RateLimitMiddleware (it also
+            # sees 429/422 outcomes that never reach this handler).
+            await _record_audit(
+                request,
                 status_code=status,
-                content=content,
-                headers={"x-request-id": request_id, **headers},
+                model_requested=body.model,
+                latency_ms=int((_clock() - started) * 1000),
+                result=result,
+                usage=content.get("usage") if isinstance(content, dict) else None,
+            )
+            return JSONResponse(
+                status_code=status, content=content, headers={"x-request-id": request_id, **headers}
             )
 
         if body.stream:
@@ -163,7 +222,7 @@ def create_app(
         # Budget settle happens once in the middleware (real usage parsed from
         # the response body); failures refund via actual = 0 there.
 
-        return await finish(result.status_code, result.body, headers)
+        return await finish(result.status_code, result.body, headers, result)
 
     @app.get("/healthz", summary="Liveness + per-candidate breaker states")
     async def healthz(request: Request) -> dict[str, Any]:

@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.metrics import fallback_total, upstream_latency
 from app.providers import MockChatBackend, OpenAICompatBackend, UpstreamBackend
 
 Clock = Callable[[], float]
@@ -114,21 +115,44 @@ class RouteResult:
 class ModelRouter:
     """Tries candidates in order, honoring each candidate's circuit breaker."""
 
-    def __init__(self, candidates: list[Candidate]) -> None:
+    def __init__(self, candidates: list[Candidate], clock: Clock = time.monotonic) -> None:
         self.candidates = candidates
+        self._clock = clock
+
+    def _fallback_reason(self, exc: Exception | None, status: int | None) -> str:
+        if isinstance(exc, httpx.TransportError):
+            return "transport_error"
+        if status == 429:
+            return "upstream_429"
+        if status is not None and status >= 500:
+            return "upstream_5xx"
+        return "circuit_open"
 
     async def route_chat(self, payload: dict[str, Any]) -> RouteResult:
         failures: list[dict[str, str]] = []
         for candidate in self.candidates:
             if not candidate.breaker.allow_request():
+                reason = self._fallback_reason(None, None)
+                fallback_total.add(1, {"from_candidate": candidate.name, "reason": reason})
                 failures.append(
                     {"candidate": candidate.name, "reason": "circuit open, skipped"}
                 )
                 continue
             try:
+                started = self._clock()
                 reply = await candidate.backend.chat(self._upstream_payload(candidate, payload))
+                upstream_latency.record(
+                    self._clock() - started, {"candidate": candidate.name}
+                )
             except httpx.TransportError as exc:  # includes TimeoutException subclasses
                 candidate.breaker.record_failure()
+                fallback_total.add(
+                    1,
+                    {
+                        "from_candidate": candidate.name,
+                        "reason": self._fallback_reason(exc, None),
+                    },
+                )
                 failures.append(
                     {
                         "candidate": candidate.name,
@@ -139,6 +163,13 @@ class ModelRouter:
 
             if reply.status_code >= 500 or reply.status_code == 429:
                 candidate.breaker.record_failure()
+                fallback_total.add(
+                    1,
+                    {
+                        "from_candidate": candidate.name,
+                        "reason": self._fallback_reason(None, reply.status_code),
+                    },
+                )
                 failures.append(
                     {"candidate": candidate.name, "reason": f"upstream {reply.status_code}"}
                 )
@@ -211,4 +242,4 @@ def build_model_router(
                 backend=backend,
             )
         )
-    return ModelRouter(candidates)
+    return ModelRouter(candidates, clock=clock)

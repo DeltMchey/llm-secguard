@@ -47,6 +47,23 @@ class Settings(BaseSettings):
     # Gateway self auth — reserved, not enforced in W1 (see app.main.gateway_auth).
     gateway_api_key: str = ""
 
+    # Rate limiting (Redis + Lua, per tenant). Empty redis_url disables the
+    # limiter entirely (fail-open): requests are never blocked by config drift.
+    redis_url: str = ""
+    rate_limit_enabled: bool = True
+    rate_limit_capacity: int = 20  # bucket size (requests per tenant)
+    rate_limit_refill_per_sec: float = 5.0  # refill rate (requests per second)
+    # Hard per-tenant LLM token budget (reserve->settle gate). W1 keeps a fixed
+    # total quota with no window reset: once exhausted the tenant is rejected
+    # until an operator resets the key. Windowed resets are deferred.
+    token_budget_per_tenant: int = 200_000
+    # max_tokens assumed for budget estimation when a request omits it.
+    token_estimate_default_max_tokens: int = 256
+
+    # PostgreSQL audit log (async SQLAlchemy). Empty database_url disables
+    # audit writing; request handling is never affected by audit failures.
+    database_url: str = ""
+
     def upstream_candidates(self) -> list[UpstreamCandidate]:
         """Candidates in fallback order.
 

@@ -1,13 +1,20 @@
 """FastAPI application factory: routes, lifespan wiring, integrations.
 
-W1 tasks 5-7 mounting points (all previously marked TODO):
+W1 tasks 5-7 mounting points:
 - Redis rate limiting: pure-ASGI middleware added below, limiter built in lifespan
 - PostgreSQL audit: AuditWriter built in lifespan, invoked from the handler
 - Prometheus metrics: /metrics scrapes the OTel PrometheusMetricReader registry
+
+W2 additions: gateway Bearer auth (T10), handler-level input guard (T1) and
+output PII masker (T2). Final request chain on /v1/chat/completions:
+
+    RateLimitMiddleware -> gateway_auth (dependency) -> pydantic -> input guard
+    -> model router -> output masker -> audit + finish
 """
 
 from __future__ import annotations
 
+import hmac
 import logging
 import time
 from collections.abc import Callable
@@ -24,7 +31,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.audit.service import AuditWriter, build_audit
 from app.config import Settings, get_settings
-from app.metrics import prometheus_registry, register_breaker_snapshot
+from app.metrics import (
+    guard_blocked_total,
+    guard_latency,
+    pii_masked_total,
+    prometheus_registry,
+    register_breaker_snapshot,
+)
+from app.middleware.input_guard import InputGuard, blocked_payload
+from app.middleware.output_pii_masker import OutputPIIMasker, extract_choices
 from app.middleware.rate_limit import RateLimiter, RateLimitMiddleware
 from app.router.models import build_model_router
 
@@ -60,14 +75,24 @@ class ChatCompletionRequest(BaseModel):
         return data
 
 
-async def gateway_auth() -> None:
-    """Reserved gateway-auth dependency (NOT enforced in W1).
+class GatewayAuthError(Exception):
+    """Caller failed Bearer auth against GATEWAY_API_KEY (handled below -> 401)."""
 
-    Extension point: once the API-key scheme is decided, verify the caller
-    against GATEWAY_API_KEY here (constant-time comparison) and reject
-    with 401.
+
+async def gateway_auth(request: Request) -> None:
+    """Bearer-key auth (W2 T10): ``Authorization: Bearer <GATEWAY_API_KEY>``.
+
+    Comparison is constant-time (``hmac.compare_digest``). An empty configured
+    key fully disables auth so local runs, CI and the existing test suite stay
+    key-free; with a key set, missing/invalid credentials yield 401.
     """
-    return None
+    expected = request.app.state.settings.gateway_api_key
+    if not expected:
+        return  # auth disabled by configuration
+    header = request.headers.get("authorization", "")
+    supplied = header[7:].strip() if header[:7].lower() == "bearer " else ""
+    if not supplied or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise GatewayAuthError()
 
 
 def create_app(
@@ -122,6 +147,11 @@ def create_app(
         if owned_audit is None:
             _log.warning("audit logging disabled: DATABASE_URL not set")
 
+        # Guards (W2): built from settings; disabled guards short-circuit in
+        # the handler but the metric series stay registered (primed zero).
+        app.state.input_guard = InputGuard(settings)
+        app.state.output_masker = OutputPIIMasker.from_settings(settings)
+
         yield
 
         if owned_limiter is not None:
@@ -133,6 +163,19 @@ def create_app(
     app = FastAPI(title="llm-secguard", version="0.1.0", lifespan=lifespan)
     app.add_middleware(RateLimitMiddleware)
 
+    @app.exception_handler(GatewayAuthError)
+    async def _gateway_auth_error(_request: Request, _exc: GatewayAuthError) -> JSONResponse:
+        return JSONResponse(
+            status_code=401,
+            content={
+                "error": {
+                    "message": "invalid or missing API key",
+                    "type": "gateway_auth_error",
+                }
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     async def _record_audit(
         request: Request,
         *,
@@ -141,6 +184,7 @@ def create_app(
         result: Any = None,
         latency_ms: int,
         usage: dict[str, Any] | None = None,
+        extra_failures: list[dict[str, Any]] | None = None,
     ) -> None:
         audit_writer: Any = request.app.state.audit
         if audit_writer is None:
@@ -154,7 +198,11 @@ def create_app(
             candidate = result.candidate
             served_model = result.body.get("model") if isinstance(result.body, dict) else None
             fallback_used = bool(result.failures)
-            failures = result.failures or None
+            failures = list(result.failures) or None
+            if extra_failures:
+                failures = (failures or []) + extra_failures
+        elif extra_failures:
+            failures = list(extra_failures)
         usage = usage or {}
         await audit_writer.record(
             tenant=ctx.get("tenant", "default"),
@@ -185,7 +233,11 @@ def create_app(
         request_id = ctx.get("request_id") or str(uuid4())
 
         async def finish(
-            status: int, content: dict, headers: dict, result: Any = None
+            status: int,
+            content: dict,
+            headers: dict,
+            result: Any = None,
+            extra_failures: list[dict[str, Any]] | None = None,
         ) -> JSONResponse:
             # Request latency is recorded once, in RateLimitMiddleware (it also
             # sees 429/422 outcomes that never reach this handler).
@@ -196,6 +248,7 @@ def create_app(
                 latency_ms=int((_clock() - started) * 1000),
                 result=result,
                 usage=content.get("usage") if isinstance(content, dict) else None,
+                extra_failures=extra_failures,
             )
             return JSONResponse(
                 status_code=status, content=content, headers={"x-request-id": request_id, **headers}
@@ -213,16 +266,67 @@ def create_app(
                 {},
             )
 
+        # Input guard (handler-level, after pydantic; timed with perf_counter).
+        input_guard: InputGuard = request.app.state.input_guard
+        verdict = None
+        if input_guard.enabled:
+            guard_started = time.perf_counter()
+            verdict = input_guard.check(body.messages)
+            guard_latency.record(time.perf_counter() - guard_started, {"guard": "input"})
+        if verdict is not None:
+            guard_blocked_total.add(1, {"guard": "input", "category": verdict.category})
+            _log.warning(
+                "input guard blocked request %s: category=%s rule=%s snippet=%r",
+                request_id,
+                verdict.category,
+                verdict.rule_id,
+                verdict.snippet,
+            )
+            return await finish(
+                400,
+                blocked_payload(verdict),
+                {},
+                extra_failures=[
+                    {"guard": "input", "category": verdict.category, "rule_id": verdict.rule_id}
+                ],
+            )
+
         model_router = request.app.state.model_router
         result = await model_router.route_chat(body.to_upstream_payload())
         headers = dict(result.headers)
         if result.candidate:
             headers["x-secguard-upstream"] = result.candidate
 
+        # Output PII masker: applied after the router reply, before audit/finish.
+        # Never changes status codes or usage — budget settlement reads the
+        # upstream's real usage and masking must not affect the bill.
+        masker: OutputPIIMasker = request.app.state.output_masker
+        if masker.enabled and result.status_code < 400 and isinstance(result.body, dict):
+            mask_started = time.perf_counter()
+            mask_hits: dict[str, int] = {}
+            for choice in extract_choices(result.body):
+                message = choice.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                if isinstance(content, str) and content:
+                    outcome = masker.mask(content)
+                    if outcome.hits:
+                        message["content"] = outcome.masked_text
+                        for pii_type, count in outcome.hits.items():
+                            pii_masked_total.add(count, {"type": pii_type})
+                            mask_hits[pii_type] = mask_hits.get(pii_type, 0) + count
+            guard_latency.record(time.perf_counter() - mask_started, {"guard": "output"})
+            if mask_hits:
+                headers["x-secguard-pii-masked"] = str(sum(mask_hits.values()))
+                extra_failures = [{"guard": "output", "masked": mask_hits}]
+            else:
+                extra_failures = None
+        else:
+            extra_failures = None
+
         # Budget settle happens once in the middleware (real usage parsed from
         # the response body); failures refund via actual = 0 there.
 
-        return await finish(result.status_code, result.body, headers, result)
+        return await finish(result.status_code, result.body, headers, result, extra_failures)
 
     @app.get("/healthz", summary="Liveness + per-candidate breaker states")
     async def healthz(request: Request) -> dict[str, Any]:
@@ -233,6 +337,10 @@ def create_app(
         return {
             "status": status,
             "mock_backend": settings.mock_backend,
+            "guards": {
+                "input": settings.input_guard_enabled,
+                "output": settings.output_guard_enabled,
+            },
             "candidates": candidates,
         }
 

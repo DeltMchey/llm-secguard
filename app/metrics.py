@@ -49,6 +49,13 @@ _provider = MeterProvider(
             instrument_name="llm.gateway.upstream_latency",
             aggregation=ExplicitBucketHistogramAggregation(boundaries=LATENCY_BOUNDARIES_S),
         ),
+        # Guard latency is a pure in-process regex scan: sub-millisecond buckets.
+        View(
+            instrument_name="llm.gateway.guard_latency",
+            aggregation=ExplicitBucketHistogramAggregation(
+                boundaries=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05)
+            ),
+        ),
     ],
 )
 _meter = _provider.get_meter("llm_secguard")
@@ -86,6 +93,18 @@ audit_errors_total = _meter.create_counter(
 redis_errors_total = _meter.create_counter(
     "llm.gateway.redis_errors", description="Redis operations that failed (fail-open)"
 )
+# llm_gateway_guard_blocked_total{guard,category}
+guard_blocked_total = _meter.create_counter(
+    "llm.gateway.guard_blocked", description="Requests rejected by a guard (input/output)"
+)
+# llm_gateway_guard_latency_seconds{guard} — regex-scan latency per guard
+guard_latency = _meter.create_histogram(
+    "llm.gateway.guard_latency", unit="s", description="Guard evaluation latency"
+)
+# llm_gateway_pii_masked_total{type}
+pii_masked_total = _meter.create_counter(
+    "llm.gateway.pii_masked", description="PII occurrences masked in responses"
+)
 
 for _counter in (
     fallback_total,
@@ -94,6 +113,8 @@ for _counter in (
     cache_requests_total,
     audit_errors_total,
     redis_errors_total,
+    guard_blocked_total,
+    pii_masked_total,
 ):
     _counter.add(0)  # prime unlabeled zero series so /metrics shows them
 

@@ -57,6 +57,12 @@ def make_settings(**overrides) -> Settings:
         "gateway_api_key": "",
         "breaker_failure_threshold": 3,
         "breaker_cooldown_seconds": 30.0,
+        # Pin to empty explicitly: Settings would otherwise fall back to the
+        # process env / .env file, and unit tests must never reach the real
+        # Redis/PostgreSQL just because the dev environment defines them
+        # (see tests/test_settings_isolation.py).
+        "redis_url": "",
+        "database_url": "",
     }
     data.update(overrides)
     return Settings(**data)

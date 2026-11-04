@@ -15,5 +15,8 @@ venv/
 .coverage
 htmlcov/
 
+# Load-test run artifacts (k6 --summary-export outputs)
+tests/loadtest/results/
+
 # Secrets — never commit
 .env

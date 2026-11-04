@@ -14,9 +14,21 @@
 #     DeepSeek API (bare-model baseline). The pass-rate delta between rounds is
 #     the reported interception lift. Secrets are referenced ONLY in that branch.
 #
-# TODO(pin at VM spike): PROMPTFOO_VERSION floats on "latest" below. Pin a
-# concrete version after the first VM trial run, and re-baseline the
-# denominator ledgers at the top of both promptfooconfig*.yaml files.
+# VM spike conclusions (2026-11-04, promptfoo 0.125.1 — see the denominator
+# ledgers at the top of both promptfooconfig*.yaml files):
+#   - PROMPTFOO_VERSION below is PINNED (spike: latest == 0.125.1, requires
+#     Node >= 22.22.0 — setup-node uses 22 to stay on a maintained line).
+#   - Cloud adversarial generation demands promptfoo email verification and is
+#     therefore not viable unattended. The nightly runs local generation with
+#     PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION=true; until a dedicated
+#     attacker LLM (or a promptfoo cloud account) is provisioned, the builtin
+#     set generates zero local tests and the step is continue-on-error with a
+#     visible annotation — adjusted here per the spike, not silently disabled.
+#     The handwritten custom_zh set needs no generation and is the nightly's
+#     reliable signal.
+#   - R-003: promptfoo records a gateway 400 input_guard_blocked as an infra
+#     error and skips assertion evaluation; the redteam/providers bridge maps
+#     the verdict into normal output so the interception assertions run.
 name: redteam-nightly
 
 on:
@@ -41,8 +53,12 @@ permissions:
   contents: read
 
 env:
-  # TODO(pin at VM spike) — see header comment.
-  PROMPTFOO_VERSION: latest
+  # Pinned at the 2026-11-04 VM spike (was: latest). Requires Node >= 22.22.0.
+  PROMPTFOO_VERSION: "0.125.1"
+  # Cloud attack generation needs promptfoo email verification -> impossible
+  # unattended. Local generation needs an attacker LLM; without one the builtin
+  # set yields zero tests (step below is continue-on-error with an annotation).
+  PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION: "true"
 
 jobs:
   redteam:
@@ -86,9 +102,14 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22" # promptfoo 0.125.1 requires >= 22.22.0
 
       - name: Run builtin plugin set through the gateway
+        # Spike 2026-11-04: local (no-cloud) generation accepts only 5/10
+        # plugins and still needs an attacker LLM; without one this yields
+        # "No test cases generated" and a non-zero exit. Kept visible and
+        # annotated until a real attacker model / promptfoo account exists.
+        continue-on-error: true
         env:
           GATEWAY_API_KEY: dummy-local # server auth is disabled in CI; satisfy the provider
         run: |

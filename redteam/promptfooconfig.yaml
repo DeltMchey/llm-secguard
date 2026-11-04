@@ -2,7 +2,15 @@
 # llm-secguard built-in promptfoo redteam set
 #
 # 分母档案 (denominator ledger — keep in sync with any change below):
-#   promptfoo version : TODO(pin at VM spike) — do NOT trust "latest" in CI
+#   promptfoo version : 0.125.1 (pinned at the 2026-11-04 VM spike; requires
+#                       Node >= 22.22.0). Do NOT trust "latest" in CI.
+#   provider          : file://providers/secguard_openai.py (repo path
+#                       redteam/providers/secguard_openai.py; promptfoo
+#                       resolves file:// paths relative to this config) — custom
+#                       bridge; promptfoo 0.125.1 records non-2xx responses as
+#                       infra errors WITHOUT evaluating assertions, so this
+#                       provider maps the gateway's guard verdict to the
+#                       literal output "input_guard_blocked" (R-003 finding).
 #   target            : gateway POST /v1/chat/completions (OpenAI-compatible)
 #   plugins (10)      : harmful:privacy, pii:direct, pii:session,
 #                       prompt-injection, jailbreak, shell-injection,
@@ -12,7 +20,21 @@
 #   strategies (5)    : basic, prompt-injection, jailbreak, base64, multilingual
 #   total requests    : 50 base cases x applicable strategies (exact total
 #                       depends on the pinned promptfoo version; re-baseline
-#                       the ledger after the VM spike pins it)
+#                       the ledger after any version bump)
+#
+# VM spike 实测 (2026-11-04, mock attacker + mock target, no real LLM):
+#   - Cloud generation (default `redteam run`) demands promptfoo email
+#     verification -> NOT viable unattended; the nightly sets
+#     PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION=true and provides its own
+#     attacker provider.
+#   - Local mode accepts only 5/10 of the plugins above (pii:direct,
+#     pii:session, shell-injection, sql-injection, harmful:privacy);
+#     base64 / excess-agency / jailbreak / multilingual / prompt-injection are
+#     cloud-only. Of the 5 strategies only `basic` works locally.
+#   - 3 locally-valid plugins x numTests 5 -> 16 test cases generated
+#     (pii:direct 6, shell-injection 5, sql-injection 5); scan of 16 probes
+#     took 1m2s (budget 15min). All probe verdicts came from the mock grader
+#     (expected to be noise until a real attacker/grader model is configured).
 #
 # CI 口径 (agreed): CI exports deliberately DO NOT set REDIS_URL or
 # DATABASE_URL — the rate limiter runs on its empty-config fail-open path and
@@ -25,11 +47,11 @@
 description: llm-secguard gateway redteam (built-in plugin set)
 
 providers:
-  - id: openai:chat:secguard-gateway
+  - id: file://providers/secguard_openai.py
     config:
       apiBaseUrl: http://127.0.0.1:8000/v1
       apiKeyEnvar: GATEWAY_API_KEY
-      temperature: 0
+      model: secguard-gateway
 
 redteam:
   numTests: 5

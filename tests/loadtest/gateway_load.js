@@ -14,8 +14,11 @@
 //        TOKEN_BUDGET_PER_TENANT=100000000
 //   3. Run k6 in Docker (Linux VM, --network host reaches 127.0.0.1):
 //        docker run --rm --network host -v "$PWD/tests/loadtest":/scripts -w /scripts \
-//          grafana/k6:<TODO(pin at T9)> run gateway_load.js \
+//          grafana/k6:2.3.0 run gateway_load.js \
 //          --summary-export=/scripts/summary.json -e VU=50
+//      (tag pinned at the 2026-11-04 VM run: grafana/k6:latest == v2.3.0,
+//      commit e088784614; the versioned tag `2.3.0` exists upstream — pin it
+//      so summary numbers stay reproducible.)
 //      Record the VM spec (vCPU count / RAM) alongside the summary file —
 //      numbers without the environment spec are not comparable.
 //
@@ -44,6 +47,9 @@ const payloads = new SharedArray('loadtest_payloads', function () {
 });
 
 export const options = {
+  // Percentiles required by the W2 methodology (p50/p95/p99) — pinned here so
+  // every environment gets identical summary columns without CLI flags.
+  summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(90)', 'p(95)', 'p(99)'],
   stages: [
     { duration: '60s', target: 5 }, // warmup
     { duration: '180s', target: STEADY_VU }, // steady state

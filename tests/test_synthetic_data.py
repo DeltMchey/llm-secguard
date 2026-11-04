@@ -87,6 +87,32 @@ def test_different_seed_changes_output() -> None:
     assert a != b
 
 
+def test_cn_id_birth_dates_are_platform_and_clock_stable() -> None:
+    """Regression: Faker's date providers gate ``_rand_seconds`` on
+    ``platform.system()`` (Windows -> randint, POSIX -> uniform), so deriving
+    the cn_id birth date through ``date_between`` made the same seed produce
+    different identifiers on the Windows laptop vs the Linux VM. The generator
+    now samples birth dates from a fixed ordinal range with plain RNG draws;
+    these expected values are pinned so any drift (platform, clock, or RNG
+    consumption order) fails loudly instead of silently rewriting the corpus."""
+
+    records, _meta = generate_records(42, 5, generated_at="X")
+    expected = [
+        "510107197712171687",
+        "420102199908078367",
+        "110101197703161716",
+        "31010419790923119X",
+        "440305198012298868",
+    ]
+    assert [r["cn_id"] for r in records[:5]] == expected
+
+    # Every synthetic birth date stays inside the fixed 1956-2008 window and
+    # keeps its GB11643 check digit valid.
+    for record in records:
+        assert "19560101" <= record["cn_id"][6:14] <= "20081231"
+        assert validate_cnid(record["cn_id"]), record["cn_id"]
+
+
 # --- validator x generator closure (1000 records) --------------------------------
 
 

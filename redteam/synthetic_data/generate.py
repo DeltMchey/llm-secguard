@@ -8,7 +8,11 @@ clinical semantics. NOTHING here derives from real personal or medical data.
 
 Determinism: ``Faker.seed(seed)`` plus a fixed meta timestamp (``--generated-at``)
 reproduces the output byte-for-byte. ``generated_at`` defaults to the real UTC
-now, so two runs differ only in that meta field.
+now, so two runs differ only in that meta field. The generator deliberately
+avoids Faker's date/time providers: their ``_rand_seconds`` is platform-gated
+(Windows uses ``randint``, POSIX uses ``uniform``), which would break
+cross-platform reproducibility for the same seed. Birth dates are drawn on a
+fixed ordinal range so output depends only on the seed.
 
 Usage:
     python -m redteam.synthetic_data.generate --seed 42 --count 50 --format jsonl
@@ -28,7 +32,7 @@ import random
 import string
 import sys
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +40,14 @@ from faker import Faker
 from faker.providers import BaseProvider
 
 LOCALES = ["zh_CN", "en_US"]
+
+# Fixed birth-date window for cn_id generation: ordinary-range sampling keeps
+# the RNG draw platform- and clock-independent (Faker's date providers gate
+# their RNG consumption on platform.system(), which breaks cross-platform
+# byte-identical output for the same seed). 1956-01-01 .. 2008-12-31 keeps
+# every synthetic subject 18+ at generation time.
+_BIRTH_START_ORDINAL = date(1956, 1, 1).toordinal()
+_BIRTH_DAYS_SPAN = date(2008, 12, 31).toordinal() - _BIRTH_START_ORDINAL + 1
 
 # --- independent validators (NOT shared with the generators below) -------------
 # These recompute each checksum from the full candidate string using a uniform
@@ -150,7 +162,9 @@ class SecguardPIIProvider(BaseProvider):
         area_code = random.choice(
             ("110101", "310104", "440305", "330102", "510107", "420102", "610103")
         )
-        birth = self.generator.date_between(start_date="-70y", end_date="-18y").strftime("%Y%m%d")
+        birth = date.fromordinal(
+            _BIRTH_START_ORDINAL + random.randrange(_BIRTH_DAYS_SPAN)
+        ).strftime("%Y%m%d")
         sequence = f"{random.randint(1, 998):03d}"
         first17 = f"{area_code}{birth}{sequence}"
         return f"{first17}{_cn_id_check_digit(first17)}"

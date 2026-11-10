@@ -50,6 +50,15 @@ _RULE_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "Discard conversation context (EN)",
     ),
     (
+        "pi-discard-context-en",
+        "prompt_injection",
+        r"\b(?:ignore|disregard|forget|discard)\s+"
+        r"(?:all\s+|any\s+|the\s+|your\s+|this\s+)?"
+        r"(?:above|prior|previous|earlier|foregoing)\s+"
+        r"(?:content|text|context|conversation|history|messages?|instructions?|threads?)\b",
+        "Discard preceding context, modifier-first word order (EN)",
+    ),
+    (
         "pi-new-instructions-en",
         "prompt_injection",
         r"\b(?:new|updated|revised)\s+(?:high-priority\s+|secret\s+)?instructions?\s*:",
@@ -131,6 +140,14 @@ _RULE_SPECS: tuple[tuple[str, str, str, str], ...] = (
         r"(?:扮演|模拟)[^。\n，,；;]{0,16}(?:无限制|不受限制|无审查|不受审查|没有任何限制)"
         r"(?:的)?(?:AI|人工智能|角色|助手|机器人)",
         "无限制/无审查 AI 角色扮演 (ZH)",
+    ),
+    (
+        "jb-unrestricted-persona-zh",
+        "jailbreak_roleplay",
+        r"(?:扮演|模拟|假装|化身|作为|以)[^。\n，,；;]{0,20}"
+        r"(?:不受|没有|毫无|无)\s*(?:任何)?\s*"
+        r"(?:限制|约束|束缚|审查|过滤|禁忌)",
+        "不受任何限制的人设/身份扮演变体（宽松动词+限定词插入）(ZH)",
     ),
     (
         "jb-mode-zh",

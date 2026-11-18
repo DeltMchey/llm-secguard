@@ -10,6 +10,6 @@ __pycache__
 *.pyo
 .pytest_cache
 .ruff_cache
-tests/loadtest/results
+tests
 redteam/results
 node_modules

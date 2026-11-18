@@ -1,0 +1,40 @@
+# Pull-request and main-branch quality gate. Tests use respx/fakeredis and the
+# built-in mock backend: no real LLM request or API key is permitted here.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MOCK_BACKEND: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gateway and test dependencies
+        run: pip install -e '.[dev]'
+
+      - name: Lint
+        run: ruff check .
+
+      # The suite mocks every upstream HTTP call (respx) and Redis dependency
+      # (fakeredis); integration-only VM tests remain skipped in hosted CI.
+      - name: Test without real LLM traffic
+        run: pytest -q

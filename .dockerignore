@@ -1,0 +1,15 @@
+# Keep the build context minimal and secret-free.
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.venv
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.ruff_cache
+tests/loadtest/results
+redteam/results
+node_modules

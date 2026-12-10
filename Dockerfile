@@ -3,7 +3,7 @@
 # Runtime: uvicorn (single worker), non-root UID 10001, MOCK_BACKEND=true for smoke.
 # No curl on purpose: health checks belong to K8s probes, not the image.
 
-FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS builder
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS builder
 
 WORKDIR /build
 
@@ -23,7 +23,13 @@ RUN pip install --no-cache-dir --prefix=/install . \
               /install/lib/python3.12/site-packages/llm_secguard-*.dist-info
 
 
-FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS runtime
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
+
+# Apply latest Debian security patches so fixed HIGH/CRITICAL OS CVEs are cleared
+# before the shift-left Trivy gate evaluates the image.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

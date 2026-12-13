@@ -242,12 +242,19 @@ class RateLimitMiddleware:
         started = time.perf_counter()
 
         # Buffer the body once and replay it downstream (the admission estimate
-        # needs the prompt). TODO(W7 streaming): estimate without full buffering.
+        # needs the prompt). Once the buffered request frames are drained,
+        # delegate to the real ``receive`` so ASGI servers (e.g. Uvicorn on
+        # spec_version 2.3) can monitor genuine client disconnects during
+        # StreamingResponse without synthesizing a premature http.disconnect.
         body = bytearray()
         buffered: list[dict] = []
+        disconnected = False
         while True:
             message = await receive()
             buffered.append(message)
+            if message.get("type") == "http.disconnect":
+                disconnected = True
+                break
             body.extend(message.get("body", b""))
             if not message.get("more_body", False):
                 break
@@ -255,7 +262,9 @@ class RateLimitMiddleware:
         async def replay_receive() -> dict:
             if buffered:
                 return buffered.pop(0)
-            return {"type": "http.disconnect"}
+            if disconnected:
+                return {"type": "http.disconnect"}
+            return await receive()
 
         app_state = scope["app"].state
         limiter = getattr(app_state, "rate_limiter", None)

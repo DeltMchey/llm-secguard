@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -461,4 +462,109 @@ async def test_stream_semantic_cache_hit_replays_sse_with_zero_tokens() -> None:
     # Only the first MISS charged 30 tokens; the HIT settled 0 tokens.
     used = int(await redis.get("secguard:budget:t-stream"))
     assert used == 30
+    await redis.aclose()
+
+
+# --- Strict ASGI 2.3 Streaming Contract (Uvicorn parity) ---------------------
+
+
+async def test_sse_stream_asgi_contract_completes_with_more_body_false() -> None:
+    """Reproduce Uvicorn (ASGI spec_version=2.3) + yielding send().
+
+    Starlette's StreamingResponse runs listen_for_disconnect(receive) and
+    stream_response(send) concurrently when spec_version < 2.4. If middleware
+    synthesizes http.disconnect once buffered request chunks are drained,
+    stream_response gets cancelled before emitting more_body=False, causing
+    Uvicorn's 'ASGI callable returned without completing response.' error.
+    """
+    redis = fake_aioredis.FakeRedis(decode_responses=True)
+    limiter = RateLimiter(
+        redis,
+        capacity=20,
+        refill_per_sec=10.0,
+        token_budget=1000,
+        default_max_tokens=100,
+    )
+    sem_cache = SemanticCache(redis, threshold=0.85, ttl_seconds=300)
+    app = create_app(
+        make_settings(mock_backend=True),
+        clock=FakeClock(),
+        limiter=limiter,
+        semantic_cache=sem_cache,
+    )
+
+    async def _invoke_raw_asgi(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        raw_body = json.dumps(payload).encode("utf-8")
+        sent: list[dict[str, Any]] = []
+        body_delivered = False
+        client_stay_open = asyncio.Event()
+
+        async def receive() -> dict[str, Any]:
+            nonlocal body_delivered
+            if not body_delivered:
+                body_delivered = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+            await client_stay_open.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+            # Yield to the event loop just like Uvicorn's socket write so
+            # StreamingResponse.listen_for_disconnect gets scheduled.
+            await asyncio.sleep(0)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"x-tenant-id", b"asgi-contract"),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8000),
+        }
+        await app(scope, receive, send)
+        return sent
+
+    async with app.router.lifespan_context(app):
+        # 1) Cache MISS -> upstream SSE stream
+        sent_miss = await _invoke_raw_asgi(
+            {
+                "model": "primary-model",
+                "messages": [{"role": "user", "content": "verify asgi stream completion"}],
+                "stream": True,
+            }
+        )
+        # 2) Cache HIT -> cached SSE replay
+        sent_hit = await _invoke_raw_asgi(
+            {
+                "model": "primary-model",
+                "messages": [{"role": "user", "content": "verify asgi stream completion"}],
+                "stream": True,
+            }
+        )
+
+    for label, sent in (("miss", sent_miss), ("hit", sent_hit)):
+        assert sent, f"{label}: no ASGI messages sent"
+        assert sent[0]["type"] == "http.response.start"
+        assert sent[0]["status"] == 200
+        headers = {k.lower(): v for k, v in sent[0].get("headers", [])}
+        assert b"text/event-stream" in headers.get(b"content-type", b"")
+
+        body_frames = [m for m in sent[1:] if m["type"] == "http.response.body"]
+        assert body_frames, f"{label}: no http.response.body frames sent"
+        assert body_frames[-1].get("more_body", False) is False, (
+            f"{label}: final http.response.body must have more_body=False"
+        )
+        raw_sse = b"".join(m.get("body", b"") for m in body_frames).decode("utf-8")
+        text, _, saw_done = _collect_sse_text(raw_sse)
+        assert saw_done is True, f"{label}: missing data: [DONE]"
+        assert "verify asgi stream completion" in text
+
     await redis.aclose()

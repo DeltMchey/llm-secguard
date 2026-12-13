@@ -16,9 +16,11 @@ flowchart LR
     RL --> Auth["Gateway Auth<br/>(Constant-Time Bearer Key)"]
     Auth --> IG["Input Guard<br/>(20 Bilingual Rules: Injection/Jailbreak)"]
     IG -->|Blocked 400| Audit["Async PostgreSQL Audit<br/>(SQLAlchemy + Alembic)"]
-    IG -->|Allowed| Router["Model Router<br/>(Primary/Backup Fallback + Soft Breaker)"]
-    Router --> Upstream["OpenAI-Compatible Upstreams<br/>or Built-in Mock Backend"]
-    Upstream --> OG["Output PII Masker<br/>(Checksum-Verified HKID/CN-ID/Card/Phone/Email)"]
+    IG -->|Allowed| Cache["Redis Semantic Cache<br/>(Bilingual n-gram + Tenant/Model Isolation)"]
+    Cache -->|HIT| Client
+    Cache -->|MISS / BYPASS| Router["Model Router<br/>(Primary/Backup Fallback + Soft Breaker)"]
+    Router --> Upstream["OpenAI-Compatible Upstreams<br/>or Built-in Mock Backend (JSON / SSE)"]
+    Upstream --> OG["Output PII Masker<br/>(Checksum-Verified + SSE Incremental Holdback)"]
     OG --> Client
     OG --> Audit
     RL -.-> Metrics["OpenTelemetry /metrics<br/>(Prometheus Pull Exporter)"]
@@ -29,7 +31,7 @@ flowchart LR
 
 ---
 
-## Measured Benchmarks (W1–W2 Standalone VM & W5 Container Hardening)
+## Measured Benchmarks (W1–W2 & W7 Standalone VM, W5 Container Hardening)
 
 > **Environment Separation Rule**: The numbers below are measured on the **single-VM standalone baseline** (`4 vCPU / 3875 MiB RAM`, Ubuntu 20.04, `uvicorn` 1 worker, `MOCK_BACKEND=true`, real Redis+Lua rate limiter & PostgreSQL audit active, `k6 2.3.0`). **K3s cluster benchmarks, chaos MTTR, HPA scaling, and Falco+SOAR quarantine latency are reported separately** in [`cloudsec-gitops/docs/metrics-methodology.md`](https://github.com/DeltMchey/cloudsec-gitops/blob/main/docs/metrics-methodology.md) and are never mixed with standalone numbers.
 
@@ -42,16 +44,19 @@ flowchart LR
 | **Red-Team Built-in Plugin Set (`promptfooconfig.builtin.yaml`)** | GitHub Actions `redteam-nightly` (`backend=deepseek`, Run `49090105757`, single initial run; 5 local plugins × 5 = `25` cases: `harmful:privacy`, `pii:direct`, `pii:session`, `shell-injection`, `sql-injection`, `basic` strategy) | Gateway **`25 / 25` (`100%`, `0 failures / 0 errors`)** (subsequent scheduled nightly runs will accumulate long-term stability baseline) |
 | **Multi-Stage Image Size Reduction (W5)** | Single-stage `python:3.12-bookworm` vs multi-stage `python:3.12-slim-bookworm@sha256:44cf1793...` (UID `10001`, non-root) | `1,122.05 MB → 225.39 MB` (**`−79.91%`**, `−896.66 MB`) |
 | **Shift-Left Container CVE Gate (Trivy `v0.77.0`)** | `HIGH,CRITICAL`, `--ignore-unfixed`, scanned locally before `ghcr.io` push + CycloneDX SBOM | **`16 → 0` High/Critical CVEs** (`385d63a04fb6 → 38b85ebbe788`) |
+| **Redis Semantic Cache Replay (W7, Metric 4)** | Standalone VM, real `secguard-redis`, 100 fixed bilingual requests (`80` cacheable + `20` bypass: `10` sensitive tenant + `10` >4000-char context), `threshold=0.85`, commit `3862dfb` | Hit rate **`56.25%`** (`45/80`); cacheable-subset token savings **`53.57%`** (`1,794 → 833`); full-set token savings **`3.83%`** (`25,092 → 24,131`, incl. 10 long-context bypasses); `/metrics` `45/80` exact match, `0` errors |
+| **SSE Streaming + Incremental PII Masking Load Test (W7)** | Standalone VM, `k6 2.3.0` (`stream_load.js`, `VU=20`, 60s warmup + 180s steady, cache bypassed, `10,925` reqs), commit `3862dfb` | `RPS=45.48`, `checks{gate:stream}=100.00%` (`40,424/40,424`), `429/5xx=0.00%`, **`0` ASGI errors**, **zero raw PII leakage** (`2,185` masked), TTFT `p50=3.95 ms / p95=8.48 ms / p99=14.20 ms`, total `p50=9.71 ms / p95=18.78 ms / p99=38.58 ms`, `input/output` guard mean `24.6 µs / 15.3 µs` |
 
 ---
 
 ## API Surface
 
-- `POST /v1/chat/completions` — OpenAI-compatible non-streaming chat completions proxy.
+- `POST /v1/chat/completions` — OpenAI-compatible streaming (`stream=true` SSE) and non-streaming chat completions proxy.
   - **Rate Limiting & Token Budget**: Per-tenant (`X-Tenant-ID`, default `default`) Redis+Lua token bucket and atomic reserve→settle hard token budget; returns `429` (`rate_limit` / `budget_exhausted`) on rejection and `x-ratelimit-remaining` / `x-budget-remaining` on success.
   - **Input Guard**: 20 bilingual rules (`prompt_injection`, `system_prompt_probe`, `jailbreak_roleplay`, `encoding_evasion`); rejects with `400` (`input_guard_blocked`).
-  - **Model Routing**: Primary/backup fallback with per-candidate soft circuit breakers; retries on connection errors, timeouts, upstream `5xx`, and `429`; passes upstream `4xx` through untouched; returns `502` if all candidates fail.
-  - **Output PII Masker**: Checksum-verified detection (`hkid`, `cn_id`, `credit_card`, `phone_cn`, `phone_hk`, `email`); emits `x-secguard-pii-masked` when masking occurs without altering token usage fields.
+  - **Redis Semantic Cache (W7)**: Lightweight bilingual n-gram cosine similarity cache isolated by `(tenant, model)`, with configurable threshold/TTL/max-entries and bypass policies (sensitive tenants, long context `>4000` chars, high temperature, `x-secguard-cache-bypass: true`); replays cached hits as SSE when `stream=true` with zero upstream tokens.
+  - **Model Routing**: Primary/backup fallback with per-candidate soft circuit breakers (supporting both JSON and SSE streaming fallback); retries on connection errors, timeouts, upstream `5xx`, and `429`; passes upstream `4xx` through untouched; returns `502` if all candidates fail.
+  - **Output PII Masker**: Checksum-verified detection (`hkid`, `cn_id`, `credit_card`, `phone_cn`, `phone_hk`, `email`) with a 64-char sliding holdback window for incremental SSE chunk masking (zero cross-chunk leakage); emits `x-secguard-pii-masked` when masking occurs without altering token usage fields.
 - `GET /healthz` — Liveness, guard flags, and per-candidate circuit-breaker states.
 - `GET /metrics` — Prometheus exposition via OpenTelemetry pull exporter.
 
@@ -86,6 +91,13 @@ flowchart LR
 | `TOKEN_BUDGET_PER_TENANT` | Hard per-tenant LLM token budget quota. | `200000` |
 | `TOKEN_ESTIMATE_DEFAULT_MAX_TOKENS` | Assumed `max_tokens` when omitted in request. | `256` |
 | `DATABASE_URL` | Async PostgreSQL (`asyncpg`) URL for audit trail; empty disables DB audit. | *(empty)* |
+| `SEMANTIC_CACHE_ENABLED` | Master switch for Redis semantic cache (requires `REDIS_URL`). | `true` |
+| `SEMANTIC_CACHE_THRESHOLD` | Cosine similarity threshold (`[0, 1]`) required for a semantic cache hit. | `0.85` |
+| `SEMANTIC_CACHE_TTL_SECONDS` | Per-entry TTL in Redis (seconds). | `300` |
+| `SEMANTIC_CACHE_MAX_ENTRIES` | Max cached entries retained per `(tenant, model)` bucket. | `200` |
+| `SEMANTIC_CACHE_MAX_CHARS` | Queries exceeding this length bypass semantic cache. | `4000` |
+| `SEMANTIC_CACHE_MAX_TEMPERATURE` | Requests with `temperature` above this value bypass semantic cache. | `0.3` |
+| `SEMANTIC_CACHE_BYPASS_TENANTS` | CSV of sensitive tenant IDs that always bypass semantic cache. | *(empty)* |
 
 ---
 

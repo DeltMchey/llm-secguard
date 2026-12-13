@@ -49,11 +49,12 @@ _provider = MeterProvider(
             instrument_name="llm.gateway.upstream_latency",
             aggregation=ExplicitBucketHistogramAggregation(boundaries=LATENCY_BOUNDARIES_S),
         ),
-        # Guard latency is a pure in-process regex scan: sub-millisecond buckets.
+        # Guard latency: sub-millisecond buckets for regex path plus upper
+        # buckets up to 500ms for optional Presidio NER path (W9).
         View(
             instrument_name="llm.gateway.guard_latency",
             aggregation=ExplicitBucketHistogramAggregation(
-                boundaries=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05)
+                boundaries=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5)
             ),
         ),
     ],

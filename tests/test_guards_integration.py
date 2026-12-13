@@ -170,11 +170,21 @@ async def test_input_guard_disabled_but_output_guard_active() -> None:
 async def test_healthz_reports_guard_state() -> None:
     async with gateway_context() as client:
         health = (await client.get("/healthz")).json()
-    assert health["guards"] == {"input": True, "output": True}
+    assert health["guards"] == {
+        "input": True,
+        "output": True,
+        "output_mode": "regex",
+        "ner_active": False,
+    }
 
     async with gateway_context(input_guard_enabled=False, output_guard_enabled=False) as client:
         health = (await client.get("/healthz")).json()
-    assert health["guards"] == {"input": False, "output": False}
+    assert health["guards"] == {
+        "input": False,
+        "output": False,
+        "output_mode": "regex",
+        "ner_active": False,
+    }
 
 
 # --- gateway auth (T10): 401 / pass / disabled ------------------------------------------

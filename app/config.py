@@ -55,10 +55,18 @@ class Settings(BaseSettings):
 
     # Output guard: PII masking on response content. Types is "all" or a CSV
     # of hkid,cn_id,credit_card,phone_cn,phone_hk,email; whitelist holds exact
-    # strings that must reach the caller verbatim.
+    # strings that must reach the caller verbatim. Mode selects the engine:
+    # "regex" (default, zero ML overhead), "ner" (Presidio NER), or "hybrid"
+    # (checksum-verified regex followed by Presidio NER).
     output_guard_enabled: bool = True
     output_pii_types: str = "all"
     output_pii_whitelist: str = ""
+    output_guard_mode: str = "regex"
+    output_ner_entities: str = (
+        "PERSON,LOCATION,EMAIL_ADDRESS,PHONE_NUMBER,CREDIT_CARD,US_SSN,MEDICAL_LICENSE"
+    )
+    output_ner_score_threshold: float = 0.5
+    output_ner_language: str = "en"
 
     # Rate limiting (Redis + Lua, per tenant). Empty redis_url disables the
     # limiter entirely (fail-open): requests are never blocked by config drift.

@@ -63,6 +63,7 @@ def make_settings(**overrides) -> Settings:
         # (see tests/test_settings_isolation.py).
         "redis_url": "",
         "database_url": "",
+        "output_guard_mode": "regex",
     }
     data.update(overrides)
     return Settings(**data)

@@ -111,12 +111,14 @@ def create_app(
     limiter: RateLimiter | None = None,
     audit: AuditWriter | None = None,
     semantic_cache: SemanticCache | None = None,
+    output_masker: OutputPIIMasker | None = None,
 ) -> FastAPI:
     """Build the gateway app.
 
-    ``limiter``/``audit``/``semantic_cache`` overrides let tests inject
-    fakeredis-backed components (or custom doubles) without REDIS_URL/DATABASE_URL
-    set; lifespan-managed resources built from settings are closed on shutdown,
+    ``limiter``/``audit``/``semantic_cache``/``output_masker`` overrides let
+    tests inject fakeredis-backed components (or custom doubles such as mock
+    Presidio NER detectors) without REDIS_URL/DATABASE_URL set;
+    lifespan-managed resources built from settings are closed on shutdown,
     injected ones stay owned by the caller.
     """
     settings = settings or get_settings()
@@ -178,10 +180,12 @@ def create_app(
         if owned_audit is None:
             _log.warning("audit logging disabled: DATABASE_URL not set")
 
-        # Guards (W2): built from settings; disabled guards short-circuit in
-        # the handler but the metric series stay registered (primed zero).
+        # Guards (W2/W9): built from settings (or injected in tests); disabled
+        # guards short-circuit in the handler while metric series stay primed.
         app.state.input_guard = InputGuard(settings)
-        app.state.output_masker = OutputPIIMasker.from_settings(settings)
+        app.state.output_masker = (
+            output_masker if output_masker is not None else OutputPIIMasker.from_settings(settings)
+        )
 
         yield
 
@@ -520,6 +524,7 @@ def create_app(
     @app.get("/healthz", summary="Liveness + per-candidate breaker states")
     async def healthz(request: Request) -> dict[str, Any]:
         model_router = request.app.state.model_router
+        masker: OutputPIIMasker = request.app.state.output_masker
         candidates = model_router.health()
         all_open = bool(candidates) and all(c["state"] == "open" for c in candidates)
         status = "ok" if candidates and not all_open else "degraded"
@@ -529,6 +534,8 @@ def create_app(
             "guards": {
                 "input": settings.input_guard_enabled,
                 "output": settings.output_guard_enabled,
+                "output_mode": masker.mode,
+                "ner_active": masker.ner_active,
             },
             "candidates": candidates,
         }

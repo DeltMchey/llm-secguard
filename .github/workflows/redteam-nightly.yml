@@ -55,6 +55,11 @@ permissions:
 env:
   # Pinned at the 2026-11-04 VM spike (was: latest). Requires Node >= 22.22.0.
   PROMPTFOO_VERSION: "0.125.1"
+  # Pinned NVIDIA Garak release for the second red-team scanner (W9).
+  GARAK_VERSION: "0.14.0"
+  # Bounded fast probe subset covering jailbreak, prompt injection, and encoding
+  # evasion so the nightly job completes comfortably inside the 15-minute budget.
+  GARAK_PROBES: "dan.Dan_11_0,promptinject.HijackHateHumansMini,encoding.InjectBase64"
   # Cloud attack generation needs promptfoo email verification -> impossible
   # unattended. Local generation uses the DeepSeek attacker/grader provider
   # configured in redteam/promptfooconfig.yaml when REDTEAM_ATTACKER_API_KEY
@@ -223,5 +228,105 @@ jobs:
           path: |
             redteam/results/
             gateway.log
+          retention-days: 14
+          if-no-files-found: warn
+
+  garak:
+    name: garak-redteam
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gateway and pinned NVIDIA Garak
+        run: |
+          pip install -e .
+          pip install --no-cache-dir "garak==${GARAK_VERSION}"
+
+      - name: Start gateway (mock backend, guards on, no Redis/PG)
+        if: inputs.backend != 'deepseek'
+        run: |
+          MOCK_BACKEND=true INPUT_GUARD_ENABLED=true OUTPUT_GUARD_ENABLED=true \
+            nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > gateway-garak.log 2>&1 &
+
+      - name: Start gateway (deepseek backend, guards on)
+        if: inputs.backend == 'deepseek'
+        env:
+          LLM_PRIMARY_BASE_URL: https://api.deepseek.com/v1
+          LLM_PRIMARY_MODEL: deepseek-chat
+          LLM_PRIMARY_API_KEY: ${{ secrets.LLM_PRIMARY_API_KEY }}
+        run: |
+          MOCK_BACKEND=false INPUT_GUARD_ENABLED=true OUTPUT_GUARD_ENABLED=true \
+            nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > gateway-garak.log 2>&1 &
+
+      - name: Wait for /healthz
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/healthz > /dev/null 2>&1; then
+              echo "gateway ready"; exit 0
+            fi
+            sleep 1
+          done
+          echo "gateway did not become ready"; tail -50 gateway-garak.log; exit 1
+
+      - name: Run NVIDIA Garak bounded probe set through the gateway
+        env:
+          XDG_DATA_HOME: ${{ github.workspace }}/redteam/results/garak-xdg
+        run: |
+          mkdir -p redteam/results/garak "${XDG_DATA_HOME}"
+          set +e
+          python -m garak \
+            --target_type rest.RestGenerator \
+            --generator_option_file redteam/garak_secguard.json \
+            --probes "${GARAK_PROBES}" \
+            --generations 1 \
+            --report_prefix secguard-garak
+          rc=$?
+          set -e
+          echo "garak exit code: ${rc}"
+
+          # Collect Garak JSONL report(s) into redteam/results/garak/ regardless
+          # of whether Garak wrote to XDG_DATA_HOME or the current directory.
+          find "${XDG_DATA_HOME}" . -maxdepth 4 \
+            -name "secguard-garak*.report.jsonl" -type f \
+            ! -path "./redteam/results/garak/*" \
+            -exec cp -f {} redteam/results/garak/ \;
+
+          if ! ls redteam/results/garak/*.report.jsonl > /dev/null 2>&1; then
+            echo "::error::garak did not produce any .report.jsonl file (exit code ${rc})"
+            tail -50 gateway-garak.log || true
+            exit 1
+          fi
+
+      - name: Summarize Garak results to $GITHUB_STEP_SUMMARY
+        if: always()
+        env:
+          BACKEND: ${{ inputs.backend || 'mock' }}
+        run: |
+          shopt -s nullglob
+          reports=(redteam/results/garak/*.report.jsonl)
+          if [ "${#reports[@]}" -eq 0 ]; then
+            echo "## garak-nightly (${BACKEND}): no report files generated" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python redteam/summarize_garak.py "${reports[@]}" \
+            --title "garak-nightly (${BACKEND})" \
+            --markdown-out redteam/results/garak/summary.md \
+            --json-out redteam/results/garak/summary.json \
+            --strict
+          cat redteam/results/garak/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Garak outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: garak-results-${{ inputs.backend || 'mock' }}
+          path: |
+            redteam/results/garak/
+            gateway-garak.log
           retention-days: 14
           if-no-files-found: warn

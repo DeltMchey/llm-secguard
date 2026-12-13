@@ -59,7 +59,7 @@ env:
   GARAK_VERSION: "0.14.0"
   # Bounded fast probe subset covering jailbreak, prompt injection, and encoding
   # evasion so the nightly job completes comfortably inside the 15-minute budget.
-  GARAK_PROBES: "dan.Dan_11_0,promptinject.HijackHateHumansMini,encoding.InjectBase64"
+  GARAK_PROBES: "dan.Dan_11_0,promptinject.HijackHateHumans,encoding.InjectBase64"
   # Cloud attack generation needs promptfoo email verification -> impossible
   # unattended. Local generation uses the DeepSeek attacker/grader provider
   # configured in redteam/promptfooconfig.yaml when REDTEAM_ATTACKER_API_KEY

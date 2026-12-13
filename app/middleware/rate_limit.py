@@ -326,14 +326,19 @@ class RateLimitMiddleware:
         scope.setdefault("state", {})["secguard_rate_ctx"] = context
 
         response_status: int | None = None
+        response_is_stream = False
         response_chunks: list[bytes] = []
 
         async def send_wrapper(message: dict) -> None:
-            nonlocal response_status
+            nonlocal response_status, response_is_stream
             if message["type"] == "http.response.start":
                 response_status = message["status"]
+                headers = message.setdefault("headers", [])
+                for hdr_name, hdr_val in headers:
+                    if hdr_name.lower() == b"content-type" and b"text/event-stream" in hdr_val:
+                        response_is_stream = True
+                        break
                 if bucket is not None:
-                    headers = message.setdefault("headers", [])
                     headers.append(
                         (b"x-ratelimit-remaining", str(bucket.remaining).encode())
                     )
@@ -341,7 +346,7 @@ class RateLimitMiddleware:
                         headers.append(
                             (b"x-budget-remaining", str(budget.remaining).encode())
                         )
-            elif message["type"] == "http.response.body":
+            elif message["type"] == "http.response.body" and not response_is_stream:
                 response_chunks.append(message.get("body", b""))
             await send(message)
 
@@ -349,9 +354,9 @@ class RateLimitMiddleware:
             await self.app(scope, replay_receive, send_wrapper)
         finally:
             # One settle point for every outcome (upstream 4xx/5xx, validation
-            # 4xx, handler crash): a response with status >= 400 refunds the
-            # whole reservation. Never on the request path — settle swallows
-            # Redis errors internally.
+            # 4xx, streaming completion, cache HIT=0, handler crash): a response
+            # with status >= 400 refunds the whole reservation. Never on the
+            # request path — settle swallows Redis errors internally.
             request_latency.record(
                 elapsed_ms() / 1000,
                 {"route": RATE_LIMITED_PATH, "status": str(response_status or 500)},
@@ -359,9 +364,12 @@ class RateLimitMiddleware:
             if budget is not None and budget.allowed and response_status is not None:
                 actual = 0
                 if response_status < 400:
-                    response = _parse_json(bytearray(b"".join(response_chunks)))
-                    usage = response.get("usage") or {}
-                    actual = int(usage.get("total_tokens") or 0)
+                    if context.get("actual_tokens") is not None:
+                        actual = int(context["actual_tokens"])
+                    else:
+                        response = _parse_json(bytearray(b"".join(response_chunks)))
+                        usage = response.get("usage") or {}
+                        actual = int(usage.get("total_tokens") or 0)
                 await limiter.settle_budget(tenant, estimate, actual)
 
 

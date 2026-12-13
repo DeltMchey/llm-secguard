@@ -77,6 +77,16 @@ class Settings(BaseSettings):
     # audit writing; request handling is never affected by audit failures.
     database_url: str = ""
 
+    # Semantic cache (Redis + lightweight bilingual n-gram embedder, W7).
+    # Disabled automatically when redis_url is empty (unless injected in tests).
+    semantic_cache_enabled: bool = True
+    semantic_cache_threshold: float = 0.85
+    semantic_cache_ttl_seconds: int = 300
+    semantic_cache_max_entries: int = 200
+    semantic_cache_max_chars: int = 4000
+    semantic_cache_max_temperature: float = 0.3
+    semantic_cache_bypass_tenants: str = ""
+
     def upstream_candidates(self) -> list[UpstreamCandidate]:
         """Candidates in fallback order.
 

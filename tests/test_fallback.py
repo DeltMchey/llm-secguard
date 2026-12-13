@@ -206,7 +206,7 @@ async def test_mock_backend_serves_openai_shaped_response_without_network():
     assert all(c["backend"] == "MockChatBackend" for c in health["candidates"])
 
 
-async def test_streaming_requests_are_rejected_in_mvp():
+async def test_streaming_requests_are_served_as_sse():
     app = create_app(make_settings(mock_backend=True), clock=FakeClock())
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
@@ -218,8 +218,9 @@ async def test_streaming_requests_are_rejected_in_mvp():
                 json={"messages": [{"role": "user", "content": "hi"}], "stream": True},
             )
 
-    assert response.status_code == 400
-    assert response.json()["error"]["type"] == "gateway_not_supported"
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert "data: [DONE]" in response.text
 
 
 async def test_missing_messages_rejected_by_validation():

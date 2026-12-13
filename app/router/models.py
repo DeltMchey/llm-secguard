@@ -8,7 +8,7 @@ the client made a mistake, switching upstream would not help.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -112,6 +112,18 @@ class RouteResult:
     failures: list[dict[str, str]] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class StreamRouteResult:
+    status_code: int
+    headers: dict[str, str]
+    candidate: str | None
+    served_model: str | None = None
+    lines: AsyncIterator[str] | None = None
+    error_body: dict[str, Any] | None = None
+    failures: list[dict[str, str]] = field(default_factory=list)
+    close: Callable[[], Awaitable[None]] | None = None
+
+
 class ModelRouter:
     """Tries candidates in order, honoring each candidate's circuit breaker."""
 
@@ -203,6 +215,93 @@ class ModelRouter:
     def _upstream_payload(candidate: Candidate, payload: dict[str, Any]) -> dict[str, Any]:
         # The gateway decides which model serves the request, not the caller.
         return {**payload, "model": candidate.model, "stream": False}
+
+    @staticmethod
+    def _upstream_stream_payload(candidate: Candidate, payload: dict[str, Any]) -> dict[str, Any]:
+        return {**payload, "model": candidate.model, "stream": True}
+
+    async def route_chat_stream(self, payload: dict[str, Any]) -> StreamRouteResult:
+        """Establish a streaming SSE connection with primary->backup fallback.
+
+        Fallback occurs during stream establishment (before the first valid
+        upstream stream response is accepted): TransportError, 5xx and 429
+        trip the candidate's breaker and fall through to the next candidate;
+        4xx is passed through untouched.
+        """
+        failures: list[dict[str, str]] = []
+        for candidate in self.candidates:
+            if not candidate.breaker.allow_request():
+                reason = self._fallback_reason(None, None)
+                fallback_total.add(1, {"from_candidate": candidate.name, "reason": reason})
+                failures.append(
+                    {"candidate": candidate.name, "reason": "circuit open, skipped"}
+                )
+                continue
+            try:
+                started = self._clock()
+                reply = await candidate.backend.chat_stream(
+                    self._upstream_stream_payload(candidate, payload)
+                )
+                upstream_latency.record(
+                    self._clock() - started, {"candidate": candidate.name}
+                )
+            except httpx.TransportError as exc:
+                candidate.breaker.record_failure()
+                fallback_total.add(
+                    1,
+                    {
+                        "from_candidate": candidate.name,
+                        "reason": self._fallback_reason(exc, None),
+                    },
+                )
+                failures.append(
+                    {
+                        "candidate": candidate.name,
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+
+            if reply.status_code >= 500 or reply.status_code == 429:
+                candidate.breaker.record_failure()
+                fallback_total.add(
+                    1,
+                    {
+                        "from_candidate": candidate.name,
+                        "reason": self._fallback_reason(None, reply.status_code),
+                    },
+                )
+                failures.append(
+                    {"candidate": candidate.name, "reason": f"upstream {reply.status_code}"}
+                )
+                continue
+
+            candidate.breaker.record_success()
+            return StreamRouteResult(
+                status_code=reply.status_code,
+                headers=reply.headers,
+                candidate=candidate.name,
+                served_model=candidate.model,
+                lines=reply.lines,
+                error_body=reply.error_body,
+                failures=failures,
+                close=reply.close,
+            )
+
+        return StreamRouteResult(
+            status_code=502,
+            headers={},
+            candidate=None,
+            served_model=None,
+            error_body={
+                "error": {
+                    "message": "all upstream candidates failed",
+                    "type": "gateway_upstream_error",
+                    "details": failures,
+                }
+            },
+            failures=failures,
+        )
 
     def health(self) -> list[dict[str, Any]]:
         return [

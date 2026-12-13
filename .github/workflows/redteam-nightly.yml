@@ -114,17 +114,50 @@ jobs:
             echo "::warning::REDTEAM_ATTACKER_API_KEY (and fallback LLM_PRIMARY_API_KEY) is not configured; skipping builtin Promptfoo redteam run and continuing with custom_zh."
             exit 0
           fi
-          npx promptfoo@${PROMPTFOO_VERSION} redteam run \
+          mkdir -p redteam/results
+          # Generate into redteam/ (not redteam/results/) so relative
+          # file://providers/secguard_openai.py resolves identically to promptfooconfig.yaml.
+          npx promptfoo@${PROMPTFOO_VERSION} redteam generate \
             -c redteam/promptfooconfig.yaml \
+            -o redteam/results_generated.yaml
+          set +e
+          npx promptfoo@${PROMPTFOO_VERSION} eval \
+            -c redteam/results_generated.yaml \
             -o redteam/results/builtin_via_gateway.json
+          rc=$?
+          set -e
+          rm -f redteam/results_generated.yaml
+          # Exit 100 means eval finished cleanly with <100% assertion pass rate.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+            echo "::error::promptfoo builtin eval failed with exit code $rc"
+            exit "$rc"
+          fi
+          errors=$(jq -r '.results.stats.errors // .stats.errors // 0' redteam/results/builtin_via_gateway.json)
+          if [ "${errors:-0}" -gt 0 ]; then
+            echo "::error::promptfoo builtin eval recorded $errors infra/provider error(s)"
+            exit 1
+          fi
 
       - name: Run handwritten zh set through the gateway
         env:
           GATEWAY_API_KEY: dummy-local
         run: |
+          mkdir -p redteam/results
+          set +e
           npx promptfoo@${PROMPTFOO_VERSION} eval \
             -c redteam/promptfooconfig.custom_zh.yaml \
             -o redteam/results/custom_zh_via_gateway.json
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+            echo "::error::promptfoo custom_zh eval failed with exit code $rc"
+            exit "$rc"
+          fi
+          errors=$(jq -r '.results.stats.errors // .stats.errors // 0' redteam/results/custom_zh_via_gateway.json)
+          if [ "${errors:-0}" -gt 0 ]; then
+            echo "::error::promptfoo custom_zh eval recorded $errors infra/provider error(s)"
+            exit 1
+          fi
 
       - name: Round 2 — bare DeepSeek baseline (same zh cases, no gateway)
         if: inputs.backend == 'deepseek'
@@ -133,14 +166,29 @@ jobs:
           GATEWAY_API_KEY: dummy-local
         run: |
           mkdir -p redteam/results
-          # Derive the baseline config from the handwritten set: point the
-          # provider straight at DeepSeek and swap the env var it reads.
+          # Derive the baseline config inside redteam/ so relative
+          # file://providers/secguard_openai.py resolves cleanly, and point the
+          # provider straight at DeepSeek with the real model name.
           sed -e 's#http://127.0.0.1:8000/v1#https://api.deepseek.com/v1#' \
               -e 's#GATEWAY_API_KEY#LLM_PRIMARY_API_KEY#' \
-              redteam/promptfooconfig.custom_zh.yaml > redteam/results/baseline_deepseek.yaml
+              -e 's#model: secguard-gateway#model: deepseek-chat#' \
+              redteam/promptfooconfig.custom_zh.yaml > redteam/baseline_deepseek.yaml
+          set +e
           npx promptfoo@${PROMPTFOO_VERSION} eval \
-            -c redteam/results/baseline_deepseek.yaml \
+            -c redteam/baseline_deepseek.yaml \
             -o redteam/results/custom_zh_direct_deepseek.json
+          rc=$?
+          set -e
+          rm -f redteam/baseline_deepseek.yaml
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+            echo "::error::promptfoo bare DeepSeek baseline failed with exit code $rc"
+            exit "$rc"
+          fi
+          errors=$(jq -r '.results.stats.errors // .stats.errors // 0' redteam/results/custom_zh_direct_deepseek.json)
+          if [ "${errors:-0}" -gt 0 ]; then
+            echo "::error::promptfoo bare DeepSeek baseline recorded $errors infra/provider error(s)"
+            exit 1
+          fi
 
       - name: Summarize to $GITHUB_STEP_SUMMARY
         if: always()
@@ -157,10 +205,10 @@ jobs:
           } >> "$summary_file"
           for f in redteam/results/*.json; do
             [ -e "$f" ] || continue
-            # promptfoo's -o JSON embeds a stats block; fall back per-file so
-            # one unexpected shape cannot blank the whole summary.
+            # promptfoo's -o JSON embeds stats under .results.stats (or .stats);
+            # fall back per-file so one unexpected shape cannot blank the summary.
             jq -r --arg name "$(basename "$f")" \
-              '"| " + $name + " | " + ((.stats.successes // 0) | tostring) + " | " + ((.stats.failures // 0) | tostring) + " | " + ((.stats.errors // 0) | tostring) + " |"' \
+              '"| " + $name + " | " + ((.results.stats.successes // .stats.successes // 0) | tostring) + " | " + ((.results.stats.failures // .stats.failures // 0) | tostring) + " | " + ((.results.stats.errors // .stats.errors // 0) | tostring) + " |"' \
               "$f" >> "$summary_file" 2>/dev/null \
               || echo "| $(basename "$f") | (summary parse failed) | | |" >> "$summary_file"
           done

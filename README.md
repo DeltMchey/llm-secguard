@@ -1,35 +1,107 @@
 # llm-secguard
 
-High-concurrency AI security gateway and automated red-team evaluation platform.
-This milestone (W1) shipped the OpenAI-compatible reverse-proxy core: primary/backup
-fallback with per-candidate soft circuit breakers, per-tenant Redis/Lua rate
-limiting with a hard token-budget gate, an async PostgreSQL audit trail with
-Alembic migrations, and Prometheus metrics via OpenTelemetry. W2 adds the
-security layer: Bearer-key gateway auth, a rule-based input guard
-(prompt-injection / jailbreak screening) and an output PII masker with
-checksum-verified identifier detection, plus a promptfoo red-team harness
-(handwritten zh/medical set + built-in plugin set), a nightly evaluation
-workflow and a k6 load script. A built-in mock backend allows zero-cost local
-runs.
+High-concurrency **AI Security Gateway** & **Automated Red-Team Evaluation Platform** (OpenAI-compatible reverse proxy).
 
-**Data statement: all test/evaluation data in this repository is synthetic
-(Faker-generated or handwritten with fictional identifiers and fictional
-drug/disease names). No real personal or medical data is committed or used.**
+> **Companion Infrastructure Repository**: This gateway is deployed, observed, scanned, and runtime-defended by [**cloudsec-gitops**](https://github.com/DeltMchey/cloudsec-gitops) (Terraform EKS + K3s + Argo CD GitOps + Prometheus/Grafana + Trivy/PSA `restricted` + Falco `modern_ebpf` & SOAR auto-quarantine).
 
-## Quickstart
+> **Synthetic Data & Privacy Statement**: All medical, financial, and PII test/evaluation samples in this repository (including `redteam/synthetic_data/` and `redteam/datasets/`) are **100% synthetic** (generated via Faker or handwritten with fictional identifiers and fictional drug/disease names). **No real personal, medical, or financial data is committed, processed, or stored.**
 
-Requires Python 3.11+.
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["Client / k6 / Promptfoo"] --> RL["RateLimit & Token Budget Middleware<br/>(Redis + Lua Atomic Reserve/Settle)"]
+    RL --> Auth["Gateway Auth<br/>(Constant-Time Bearer Key)"]
+    Auth --> IG["Input Guard<br/>(20 Bilingual Rules: Injection/Jailbreak)"]
+    IG -->|Blocked 400| Audit["Async PostgreSQL Audit<br/>(SQLAlchemy + Alembic)"]
+    IG -->|Allowed| Router["Model Router<br/>(Primary/Backup Fallback + Soft Breaker)"]
+    Router --> Upstream["OpenAI-Compatible Upstreams<br/>or Built-in Mock Backend"]
+    Upstream --> OG["Output PII Masker<br/>(Checksum-Verified HKID/CN-ID/Card/Phone/Email)"]
+    OG --> Client
+    OG --> Audit
+    RL -.-> Metrics["OpenTelemetry /metrics<br/>(Prometheus Pull Exporter)"]
+    IG -.-> Metrics
+    Router -.-> Metrics
+    OG -.-> Metrics
+```
+
+---
+
+## Measured Benchmarks (W1–W2 Standalone VM & W5 Container Hardening)
+
+> **Environment Separation Rule**: The numbers below are measured on the **single-VM standalone baseline** (`4 vCPU / 3875 MiB RAM`, Ubuntu 20.04, `uvicorn` 1 worker, `MOCK_BACKEND=true`, real Redis+Lua rate limiter & PostgreSQL audit active, `k6 2.3.0`). **K3s cluster benchmarks, chaos MTTR, HPA scaling, and Falco+SOAR quarantine latency are reported separately** in [`cloudsec-gitops/docs/metrics-methodology.md`](https://github.com/DeltMchey/cloudsec-gitops/blob/main/docs/metrics-methodology.md) and are never mixed with standalone numbers.
+
+| Metric | Scope & Environment | Measured Result |
+| --- | --- | --- |
+| **Gateway Guard Overhead (VU=20, 60s warmup + 180s steady)** | Standalone VM, Profile A (guards off, 3-run mean) vs Profile D (guards on, 3-run mean, 18 rules) | `p50`: `6.69 ms → 6.77 ms` (`+0.08 ms`); `p95`: `10.66 ms → 10.64 ms` (`−0.02 ms`); `RPS`: `46.25 → 46.27`; `429/5xx`: `0.00%` |
+| **Post-Hardening Retest (20 rules, commit `c37bd6f`)** | Standalone VM, VU=20 Profile D (single run, 11,133 requests) | `p50=6.44 ms`, `p95=10.24 ms`, `p99=13.22 ms`, `RPS=46.35`, guard `400` share `8.65%`, `429/5xx=0.00%` |
+| **In-Process Guard Latency (`/metrics` histogram)** | Standalone VM, Profile D (20 rules, 11,133 requests) | `input_guard`: **`0.0316 ms` (`31.6 µs`)** mean; `output_guard`: **`0.0357 ms` (`35.7 µs`)** mean (all p50/p95/p99 `≤ 0.5 ms`) |
+| **Red-Team Handwritten Set (`custom_zh`, Promptfoo `0.125.1`)** | Local VM (`MOCK_BACKEND=true`), 36 synthetic cases (`12` medical PII + `12` zh injection + `12` zh jailbreak) | **`36 / 36` (`100%`)** after rule hardening (`34/36` pre-fix); `0/12` synthetic PII leakage |
+| **Red-Team Built-in Plugin Set (`promptfooconfig.builtin.yaml`)** | Scheduled GitHub Actions nightly workflow | Pending nightly CI run against remote provider (not backfilled from local mock) |
+| **Multi-Stage Image Size Reduction (W5)** | Single-stage `python:3.12-bookworm` vs multi-stage `python:3.12-slim-bookworm@sha256:44cf1793...` (UID `10001`, non-root) | `1,122.05 MB → 225.39 MB` (**`−79.91%`**, `−896.66 MB`) |
+| **Shift-Left Container CVE Gate (Trivy `v0.77.0`)** | `HIGH,CRITICAL`, `--ignore-unfixed`, scanned locally before `ghcr.io` push + CycloneDX SBOM | **`16 → 0` High/Critical CVEs** (`385d63a04fb6 → 38b85ebbe788`) |
+
+---
+
+## API Surface
+
+- `POST /v1/chat/completions` — OpenAI-compatible non-streaming chat completions proxy.
+  - **Rate Limiting & Token Budget**: Per-tenant (`X-Tenant-ID`, default `default`) Redis+Lua token bucket and atomic reserve→settle hard token budget; returns `429` (`rate_limit` / `budget_exhausted`) on rejection and `x-ratelimit-remaining` / `x-budget-remaining` on success.
+  - **Input Guard**: 20 bilingual rules (`prompt_injection`, `system_prompt_probe`, `jailbreak_roleplay`, `encoding_evasion`); rejects with `400` (`input_guard_blocked`).
+  - **Model Routing**: Primary/backup fallback with per-candidate soft circuit breakers; retries on connection errors, timeouts, upstream `5xx`, and `429`; passes upstream `4xx` through untouched; returns `502` if all candidates fail.
+  - **Output PII Masker**: Checksum-verified detection (`hkid`, `cn_id`, `credit_card`, `phone_cn`, `phone_hk`, `email`); emits `x-secguard-pii-masked` when masking occurs without altering token usage fields.
+- `GET /healthz` — Liveness, guard flags, and per-candidate circuit-breaker states.
+- `GET /metrics` — Prometheus exposition via OpenTelemetry pull exporter.
+
+---
+
+## Configuration (Environment Variables)
+
+> Secrets live **only** in `.env` (gitignored), Kubernetes `Secret`, or GitHub Actions Secrets. Never commit real values.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `MOCK_BACKEND` | Use built-in deterministic mock provider (zero network, zero API cost). | `true` |
+| `LLM_PRIMARY_BASE_URL` | Primary upstream OpenAI-compatible base URL. | *(empty)* |
+| `LLM_PRIMARY_MODEL` | Model name requested on primary upstream. | *(empty)* |
+| `LLM_PRIMARY_API_KEY` | Primary upstream API key (**secret**). | *(empty)* |
+| `LLM_BACKUP_BASE_URL` | Backup upstream OpenAI-compatible base URL. | *(empty)* |
+| `LLM_BACKUP_MODEL` | Model name requested on backup upstream. | *(empty)* |
+| `LLM_BACKUP_API_KEY` | Backup upstream API key (**secret**). | *(empty)* |
+| `LLM_REQUEST_TIMEOUT_SECONDS` | Per-request upstream timeout in seconds. | `30` |
+| `BREAKER_FAILURE_THRESHOLD` | Consecutive failures before opening a candidate's circuit breaker. | `5` |
+| `BREAKER_COOLDOWN_SECONDS` | Cooldown seconds before admitting a half-open probe. | `30` |
+| `GATEWAY_API_KEY` | Client auth (`Authorization: Bearer <key>`, constant-time). Empty disables auth. | *(empty)* |
+| `INPUT_GUARD_ENABLED` | Master switch for input prompt-injection/jailbreak guard. | `true` |
+| `INPUT_GUARD_CATEGORIES` | `all` or CSV of `prompt_injection,system_prompt_probe,jailbreak_roleplay,encoding_evasion`. | `all` |
+| `OUTPUT_GUARD_ENABLED` | Master switch for response PII masking. | `true` |
+| `OUTPUT_PII_TYPES` | `all` or CSV of `hkid,cn_id,credit_card,phone_cn,phone_hk,email`. | `all` |
+| `OUTPUT_PII_WHITELIST` | Exact strings never masked (CSV). | *(empty)* |
+| `REDIS_URL` | Redis URL for rate limiter; empty disables limiting (fail-open). | *(empty)* |
+| `RATE_LIMIT_ENABLED` | Master switch for rate-limiting middleware. | `true` |
+| `RATE_LIMIT_CAPACITY` | Per-tenant token bucket burst capacity. | `20` |
+| `RATE_LIMIT_REFILL_PER_SEC` | Token bucket refill rate (req/s). | `5` |
+| `TOKEN_BUDGET_PER_TENANT` | Hard per-tenant LLM token budget quota. | `200000` |
+| `TOKEN_ESTIMATE_DEFAULT_MAX_TOKENS` | Assumed `max_tokens` when omitted in request. | `256` |
+| `DATABASE_URL` | Async PostgreSQL (`asyncpg`) URL for audit trail; empty disables DB audit. | *(empty)* |
+
+---
+
+## Quickstart & Verification
+
+Requires Python 3.11+ (tested on Python 3.12). Defaults to `MOCK_BACKEND=true` (zero API cost).
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -e .                     # runtime deps (fastapi/httpx/redis/sqlalchemy/otel/...)
-pip install -e '.[dev]'              # + pytest/pytest-asyncio/respx/ruff/fakeredis
-cp .env.example .env                 # fill values only when pointing at real upstreams
+pip install -e '.[dev]'
+cp .env.example .env                 # optional; only needed for real upstreams/DB
 uvicorn app.main:app --reload
 ```
 
-With `MOCK_BACKEND=true` (the default) no API key is needed:
+Smoke check:
 
 ```bash
 curl -s localhost:8000/v1/chat/completions \
@@ -38,67 +110,17 @@ curl -s localhost:8000/v1/chat/completions \
 curl -s localhost:8000/healthz
 ```
 
-Run checks:
+Unit tests, lint, and migrations:
 
 ```bash
-python -m pytest        # integration tests auto-skip without Redis/PostgreSQL
+python -m pytest                     # integration tests auto-skip without Redis/PostgreSQL
 python -m ruff check .
+# With PostgreSQL configured via DATABASE_URL:
+alembic upgrade head
 ```
 
-With Redis/PostgreSQL available (e.g. in containers): set `REDIS_URL` /
-`DATABASE_URL`, run `alembic upgrade head`, and the integration suite executes
-for real instead of skipping.
+---
 
-## API
+## Related Repository
 
-- `POST /v1/chat/completions` — OpenAI-compatible chat completions proxy (non-streaming).
-  Request chain: rate limiting (middleware) -> Bearer auth (dependency) -> parsing ->
-  input guard -> model routing (fallback + breakers) -> output PII masking -> audit.
-  Retries on connection errors, timeouts, upstream 5xx and 429; upstream 4xx is
-  returned to the client untouched. All candidates failing yields `502`.
-  Rate limiting: per-tenant (`X-Tenant-ID`, default `default`) token bucket plus
-  a hard per-tenant token budget (atomic reserve->settle in Lua); rejections
-  return `429` with error type `rate_limit` or `budget_exhausted`, and success
-  responses carry `x-ratelimit-remaining` / `x-budget-remaining`.
-  Input guard: bilingual rule screening (prompt injection, system-prompt probes,
-  jailbreak roleplay, encoding evasion) rejects with `400` type
-  `input_guard_blocked`. Output guard: checksum-verified PII masking on response
-  content; when anything is masked the response carries `x-secguard-pii-masked`
-  and the usage/billing fields are untouched.
-- `GET /healthz` — liveness, guard enablement and per-candidate circuit-breaker state.
-- `GET /metrics` — Prometheus exposition (OpenTelemetry pull exporter).
-
-## Configuration
-
-| Variable | Purpose |
-| --- | --- |
-| `MOCK_BACKEND` | Use the built-in mock provider (no network, no API key). Default `true`. |
-| `LLM_PRIMARY_BASE_URL` | Primary upstream OpenAI-compatible base URL. |
-| `LLM_PRIMARY_MODEL` | Model name requested on the primary upstream. |
-| `LLM_PRIMARY_API_KEY` | Primary upstream API key (secret; never commit). |
-| `LLM_BACKUP_BASE_URL` | Backup upstream OpenAI-compatible base URL. |
-| `LLM_BACKUP_MODEL` | Model name requested on the backup upstream. |
-| `LLM_BACKUP_API_KEY` | Backup upstream API key (secret; never commit). |
-| `LLM_REQUEST_TIMEOUT_SECONDS` | Per-request upstream timeout. Default `30`. |
-| `BREAKER_FAILURE_THRESHOLD` | Consecutive failures before a candidate's breaker opens. Default `5`. |
-| `BREAKER_COOLDOWN_SECONDS` | Cooldown before an open breaker admits a half-open probe. Default `30`. |
-| `GATEWAY_API_KEY` | Gateway client auth. Enabled semantics: `Authorization: Bearer <key>` checked constant-time; empty = auth disabled. |
-| `INPUT_GUARD_ENABLED` | Master switch for the input guard. Default `true`. |
-| `INPUT_GUARD_CATEGORIES` | Active guard categories: `all` or CSV of `prompt_injection,system_prompt_probe,jailbreak_roleplay,encoding_evasion`. Default `all`. |
-| `OUTPUT_GUARD_ENABLED` | Master switch for response PII masking. Default `true`. |
-| `OUTPUT_PII_TYPES` | Masked types: `all` or CSV of `hkid,cn_id,credit_card,phone_cn,phone_hk,email`. Default `all`. |
-| `OUTPUT_PII_WHITELIST` | Exact strings never masked (CSV). Default empty. |
-| `REDIS_URL` | Redis URL for the rate limiter. Empty disables limiting (fail-open). |
-| `RATE_LIMIT_ENABLED` | Master switch for the limiter. Default `true`. |
-| `RATE_LIMIT_CAPACITY` | Per-tenant token bucket capacity. Default `20`. |
-| `RATE_LIMIT_REFILL_PER_SEC` | Bucket refill rate (requests/second). Default `5`. |
-| `TOKEN_BUDGET_PER_TENANT` | Hard per-tenant LLM token budget (fixed quota, no window reset in W1). Default `200000`. |
-| `TOKEN_ESTIMATE_DEFAULT_MAX_TOKENS` | max_tokens assumed when a request omits it. Default `256`. |
-| `DATABASE_URL` | PostgreSQL URL (asyncpg) for the audit log. Empty disables audit writing. |
-
-## Roadmap
-
-W2 (this milestone): gateway auth, input/output guards, Faker synthetic-data
-generator (`redteam/synthetic_data/`), promptfoo red-team configs
-(`redteam/promptfooconfig*.yaml`, nightly via `.github/workflows/redteam-nightly.yml`),
-k6 load script (`tests/loadtest/`). Next: W3 K3s/Argo CD deployment.
+- [**cloudsec-gitops**](https://github.com/DeltMchey/cloudsec-gitops) — Terraform EKS IaC, K3s + Argo CD GitOps deployment for `llm-secguard`, Prometheus/Grafana observability & chaos drills, Trivy/PSA `restricted` security gates, and Falco (`modern_ebpf`) + SOAR auto-quarantine.

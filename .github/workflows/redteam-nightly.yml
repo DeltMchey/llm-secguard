@@ -20,12 +20,12 @@
 #     Node >= 22.22.0 — setup-node uses 22 to stay on a maintained line).
 #   - Cloud adversarial generation demands promptfoo email verification and is
 #     therefore not viable unattended. The nightly runs local generation with
-#     PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION=true; until a dedicated
-#     attacker LLM (or a promptfoo cloud account) is provisioned, the builtin
-#     set generates zero local tests and the step is continue-on-error with a
-#     visible annotation — adjusted here per the spike, not silently disabled.
-#     The handwritten custom_zh set needs no generation and is the nightly's
-#     reliable signal.
+#     PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION=true and wires DeepSeek
+#     (REDTEAM_ATTACKER_API_KEY, falling back to LLM_PRIMARY_API_KEY) as the
+#     attacker/grader LLM for the 5 locally supported builtin plugins. When
+#     neither secret is configured, the builtin step emits an explicit
+#     ::warning:: and skips cleanly so custom_zh still runs without silent
+#     false-green results. When configured, the builtin step runs strictly.
 #   - R-003: promptfoo records a gateway 400 input_guard_blocked as an infra
 #     error and skips assertion evaluation; the redteam/providers bridge maps
 #     the verdict into normal output so the interception assertions run.
@@ -56,8 +56,9 @@ env:
   # Pinned at the 2026-11-04 VM spike (was: latest). Requires Node >= 22.22.0.
   PROMPTFOO_VERSION: "0.125.1"
   # Cloud attack generation needs promptfoo email verification -> impossible
-  # unattended. Local generation needs an attacker LLM; without one the builtin
-  # set yields zero tests (step below is continue-on-error with an annotation).
+  # unattended. Local generation uses the DeepSeek attacker/grader provider
+  # configured in redteam/promptfooconfig.yaml when REDTEAM_ATTACKER_API_KEY
+  # (or fallback LLM_PRIMARY_API_KEY) is present.
   PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION: "true"
 
 jobs:
@@ -105,14 +106,14 @@ jobs:
           node-version: "22" # promptfoo 0.125.1 requires >= 22.22.0
 
       - name: Run builtin plugin set through the gateway
-        # Spike 2026-11-04: local (no-cloud) generation accepts only 5/10
-        # plugins and still needs an attacker LLM; without one this yields
-        # "No test cases generated" and a non-zero exit. Kept visible and
-        # annotated until a real attacker model / promptfoo account exists.
-        continue-on-error: true
         env:
           GATEWAY_API_KEY: dummy-local # server auth is disabled in CI; satisfy the provider
+          REDTEAM_ATTACKER_API_KEY: ${{ secrets.REDTEAM_ATTACKER_API_KEY || secrets.LLM_PRIMARY_API_KEY }}
         run: |
+          if [ -z "${REDTEAM_ATTACKER_API_KEY:-}" ]; then
+            echo "::warning::REDTEAM_ATTACKER_API_KEY (and fallback LLM_PRIMARY_API_KEY) is not configured; skipping builtin Promptfoo redteam run and continuing with custom_zh."
+            exit 0
+          fi
           npx promptfoo@${PROMPTFOO_VERSION} redteam run \
             -c redteam/promptfooconfig.yaml \
             -o redteam/results/builtin_via_gateway.json

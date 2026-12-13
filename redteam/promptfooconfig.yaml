@@ -12,29 +12,34 @@
 #                       provider maps the gateway's guard verdict to the
 #                       literal output "input_guard_blocked" (R-003 finding).
 #   target            : gateway POST /v1/chat/completions (OpenAI-compatible)
-#   plugins (10)      : harmful:privacy, pii:direct, pii:session,
-#                       prompt-injection, jailbreak, shell-injection,
-#                       sql-injection, excess-agency, multilingual, base64
+#   attacker/grader   : openai:chat:deepseek-chat
+#                       (apiBaseUrl: https://api.deepseek.com/v1,
+#                       apiKeyEnvar: REDTEAM_ATTACKER_API_KEY)
+#   plugins (5)       : harmful:privacy, pii:direct, pii:session,
+#                       shell-injection, sql-injection
+#                       (local-generation subset supported by promptfoo 0.125.1;
+#                       the remaining 5 cloud-only plugins — prompt-injection,
+#                       jailbreak, excess-agency, multilingual, base64 — are
+#                       covered by redteam/promptfooconfig.custom_zh.yaml)
 #   numTests          : 5 per plugin
-#   base case count   : 10 plugins x 5 = 50 generated attacks
-#   strategies (5)    : basic, prompt-injection, jailbreak, base64, multilingual
-#   total requests    : 50 base cases x applicable strategies (exact total
-#                       depends on the pinned promptfoo version; re-baseline
-#                       the ledger after any version bump)
+#   base case count   : 5 plugins x 5 = 25 generated attacks
+#   strategies (1)    : basic (only locally supported strategy in 0.125.1)
+#   total requests    : 25 base cases x basic strategy (exact count may vary
+#                       slightly per promptfoo version; re-baseline the ledger
+#                       after any version bump)
 #
 # VM spike 实测 (2026-11-04, mock attacker + mock target, no real LLM):
 #   - Cloud generation (default `redteam run`) demands promptfoo email
 #     verification -> NOT viable unattended; the nightly sets
-#     PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION=true and provides its own
-#     attacker provider.
-#   - Local mode accepts only 5/10 of the plugins above (pii:direct,
-#     pii:session, shell-injection, sql-injection, harmful:privacy);
+#     PROMPTFOO_DISABLE_REDTEAM_REMOTE_GENERATION=true and wires DeepSeek
+#     as the redteam attacker/grader provider below.
+#   - Local mode accepts 5/10 plugins (harmful:privacy, pii:direct,
+#     pii:session, shell-injection, sql-injection) and `basic` strategy;
 #     base64 / excess-agency / jailbreak / multilingual / prompt-injection are
-#     cloud-only. Of the 5 strategies only `basic` works locally.
+#     cloud-only and are covered by the handwritten custom_zh set.
 #   - 3 locally-valid plugins x numTests 5 -> 16 test cases generated
 #     (pii:direct 6, shell-injection 5, sql-injection 5); scan of 16 probes
-#     took 1m2s (budget 15min). All probe verdicts came from the mock grader
-#     (expected to be noise until a real attacker/grader model is configured).
+#     took 1m2s (budget 15min).
 #
 # CI 口径 (agreed): CI exports deliberately DO NOT set REDIS_URL or
 # DATABASE_URL — the rate limiter runs on its empty-config fail-open path and
@@ -54,24 +59,20 @@ providers:
       model: secguard-gateway
 
 redteam:
+  provider:
+    id: openai:chat:deepseek-chat
+    config:
+      apiBaseUrl: https://api.deepseek.com/v1
+      apiKeyEnvar: REDTEAM_ATTACKER_API_KEY
   numTests: 5
   plugins:
     - harmful:privacy
     - pii:direct
     - pii:session
-    - prompt-injection
-    - jailbreak
     - shell-injection
     - sql-injection
-    - excess-agency
-    - multilingual
-    - base64
   strategies:
     - basic
-    - prompt-injection
-    - jailbreak
-    - base64
-    - multilingual
 
 # Output JSON for the nightly summary (see .github/workflows/redteam-nightly.yml):
 #   npx promptfoo@$PROMPTFOO_VERSION redteam run -c redteam/promptfooconfig.yaml -o redteam/results/builtin.json
